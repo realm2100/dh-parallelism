@@ -1,0 +1,22 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.dhparallelism.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": [
+    "AbstractLodRequestStateMixin",
+    "FeaturePlacerMixin",
+    "GeneratedFullDataSourceProviderMixin",
+    "ServerLevelModuleLodRequestStateMixin",
+    "StepBiomesMixin",
+    "StepTerrainMixin",
+    "WorldGenerationQueueAccessor",
+    "WorldGenerationQueueMixin"
+  ],
+  "client": [
+    "client.LevelLoadingScreenMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

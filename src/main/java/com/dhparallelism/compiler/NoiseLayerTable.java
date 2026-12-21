@@ -1,0 +1,252 @@
+package com.dhparallelism.compiler;
+
+import net.minecraft.world.level.levelgen.synth.GradientNoise;
+import net.minecraft.world.level.levelgen.synth.Noise;
+import net.minecraft.world.level.levelgen.synth.NoiseStack;
+import net.minecraft.world.level.levelgen.synth.PerlinNoise;
+import net.minecraft.world.level.levelgen.synth.SimplexNoise;
+import net.minecraft.world.level.levelgen.synth.SmearedPerlinNoise;
+
+import java.nio.IntBuffer;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Collects all seeded Minecraft 26.4 noise octaves (Perlin, SmearedPerlin, Simplex) referenced by a dimension,
+ * flattens their 256-entry permutation tables into a single GPU int[] SSBO, and computes exact double-precision
+ * wrapped phase offsets per dispatch so GPU FP32 noise evaluation stays accurate even at X/Z = 30,000,000.
+ */
+public final class NoiseLayerTable {
+    public enum Kind {
+        PERLIN,
+        SMEARED_PERLIN,
+        SIMPLEX
+    }
+
+    public enum AxisMapping {
+        XYZ,
+        XZ0,
+        ZX0
+    }
+
+    public record OctaveEntry(
+            int index,
+            Kind kind,
+            AxisMapping axisMapping,
+            int permBase,
+            double offsetX,
+            double offsetY,
+            double offsetZ,
+            double freqXZ,
+            double freqY,
+            float amplitude,
+            double fudgeYScale
+    ) {}
+
+    public record NoiseStackRef(int firstOctaveIndex, int octaveCount) {}
+
+    private static final double ROUND_OFF = 33554432.0; // 2^25 (matches GradientNoise.ROUND_OFF)
+
+    private final List<OctaveEntry> octaves = new ArrayList<>();
+    private final List<Integer> permTable = new ArrayList<>();
+    private final Map<GradientNoise, Integer> permBaseCache = new IdentityHashMap<>();
+
+    public NoiseStackRef registerNoise(Noise noise, double xzScale, double yScale) {
+        return registerNoise(noise, xzScale, yScale, AxisMapping.XYZ);
+    }
+
+    public NoiseStackRef registerNoise(Noise noise, double xzScale, double yScale, AxisMapping axisMapping) {
+        int start = octaves.size();
+        collectRecursive(noise, xzScale, yScale, 1.0f, axisMapping);
+        return new NoiseStackRef(start, octaves.size() - start);
+    }
+
+    public int registerSimplex(SimplexNoise simplex) {
+        int permBase = internPermTable(simplex);
+        int idx = octaves.size();
+        octaves.add(new OctaveEntry(
+                idx,
+                Kind.SIMPLEX,
+                AxisMapping.XYZ,
+                permBase,
+                NoiseReflector.getOffsetX(simplex),
+                NoiseReflector.getOffsetY(simplex),
+                NoiseReflector.getOffsetZ(simplex),
+                1.0,
+                1.0,
+                1.0f,
+                0.0
+        ));
+        return idx;
+    }
+
+    private void collectRecursive(Noise noise, double freqXZ, double freqY, float amp, AxisMapping axisMapping) {
+        if (noise instanceof NoiseStack stack) {
+            for (NoiseReflector.NoiseLayerView layer : NoiseReflector.getLayers(stack)) {
+                collectRecursive(
+                        layer.noise(),
+                        freqXZ * layer.frequency(),
+                        freqY * layer.frequency(),
+                        amp * layer.amplitude(),
+                        axisMapping
+                );
+            }
+        } else if (noise instanceof SmearedPerlinNoise smeared) {
+            int permBase = internPermTable(smeared);
+            int idx = octaves.size();
+            octaves.add(new OctaveEntry(
+                    idx,
+                    Kind.SMEARED_PERLIN,
+                    axisMapping,
+                    permBase,
+                    NoiseReflector.getOffsetX(smeared),
+                    NoiseReflector.getOffsetY(smeared),
+                    NoiseReflector.getOffsetZ(smeared),
+                    freqXZ,
+                    freqY,
+                    amp,
+                    NoiseReflector.getFudgeYScale(smeared)
+            ));
+        } else if (noise instanceof PerlinNoise perlin) {
+            int permBase = internPermTable(perlin);
+            int idx = octaves.size();
+            octaves.add(new OctaveEntry(
+                    idx,
+                    Kind.PERLIN,
+                    axisMapping,
+                    permBase,
+                    NoiseReflector.getOffsetX(perlin),
+                    NoiseReflector.getOffsetY(perlin),
+                    NoiseReflector.getOffsetZ(perlin),
+                    freqXZ,
+                    freqY,
+                    amp,
+                    0.0
+            ));
+        } else if (noise instanceof SimplexNoise simplex) {
+            int permBase = internPermTable(simplex);
+            int idx = octaves.size();
+            octaves.add(new OctaveEntry(
+                    idx,
+                    Kind.SIMPLEX,
+                    axisMapping,
+                    permBase,
+                    NoiseReflector.getOffsetX(simplex),
+                    NoiseReflector.getOffsetY(simplex),
+                    NoiseReflector.getOffsetZ(simplex),
+                    freqXZ,
+                    freqY,
+                    amp,
+                    0.0
+            ));
+        } else {
+            throw new UnsupportedOperationException("Unsupported Noise implementation: " + noise.getClass().getName());
+        }
+    }
+
+    private int internPermTable(GradientNoise noise) {
+        Integer existing = permBaseCache.get(noise);
+        if (existing != null) {
+            return existing;
+        }
+        int base = permTable.size();
+        byte[] perms = NoiseReflector.getPerms(noise);
+        for (int i = 0; i < 256; i++) {
+            permTable.add(perms[i] & 0xFF);
+        }
+        permBaseCache.put(noise, base);
+        return base;
+    }
+
+    public List<OctaveEntry> getOctaves() {
+        return octaves;
+    }
+
+    public int getOctaveCount() {
+        return octaves.size();
+    }
+
+    public static final int OCTAVE_META_INTS = 8;
+
+    public int[] buildPermTableArray() {
+        int octCount = octaves.size();
+        int metaInts = Math.max(1, octCount) * OCTAVE_META_INTS;
+        int permInts = Math.max(256, permTable.size());
+        int[] out = new int[metaInts + permInts];
+
+        for (int i = 0; i < octCount; i++) {
+            OctaveEntry oct = octaves.get(i);
+            int base = i * OCTAVE_META_INTS;
+            int flags = oct.kind().ordinal() | (oct.axisMapping().ordinal() << 4);
+            out[base] = metaInts + oct.permBase();
+            out[base + 1] = flags;
+            out[base + 2] = Float.floatToRawIntBits((float) oct.freqXZ());
+            out[base + 3] = Float.floatToRawIntBits((float) oct.freqY());
+            out[base + 4] = Float.floatToRawIntBits(oct.amplitude());
+            out[base + 5] = Float.floatToRawIntBits((float) oct.fudgeYScale());
+            out[base + 6] = 0;
+            out[base + 7] = 0;
+        }
+        for (int i = 0; i < permTable.size(); i++) {
+            out[metaInts + i] = permTable.get(i);
+        }
+        return out;
+    }
+
+    public int getPermTableMetaOffset() {
+        return Math.max(1, octaves.size()) * OCTAVE_META_INTS;
+    }
+
+    /**
+     * Writes per-octave origin phase offsets (float offsetX, offsetY, offsetZ, pad) computed in double
+     * precision modulo 256 for the given world origin (originBlockX, originBlockZ).
+     * Because Perlin permutation indices are 256-periodic and GradientNoise.wrap wraps modulo 2^25
+     * (a multiple of 256), reducing (wrap(origin * freq) + offset) mod 256 preserves exact Perlin values
+     * while keeping GPU FP32 coordinates small even at millions of blocks from spawn.
+     */
+    public void writeOctavePhases(IntBuffer dst, int intOffset, int originBlockX, int originBlockZ) {
+        int pos = intOffset;
+        for (OctaveEntry oct : octaves) {
+            double px;
+            double py;
+            double pz;
+            if (oct.kind == Kind.SIMPLEX) {
+                if (oct.axisMapping == AxisMapping.XZ0) {
+                    // 2D SimplexNoise.get(x, z) adds offsetX to x and offsetY to z (not 256-periodic)
+                    px = originBlockX * oct.freqXZ + oct.offsetX;
+                    py = oct.offsetY;
+                    pz = originBlockZ * oct.freqXZ + oct.offsetY;
+                } else {
+                    // EndIslandFunction passes world coords directly
+                    px = oct.offsetX;
+                    py = oct.offsetY;
+                    pz = oct.offsetZ;
+                }
+            } else if (oct.axisMapping == AxisMapping.ZX0) {
+                // ShiftB evaluates noise(z * 0.25, x * 0.25, 0)
+                px = wrapMod256(wrapMojang(originBlockZ * oct.freqXZ) + oct.offsetX);
+                py = wrapMod256(wrapMojang(originBlockX * oct.freqXZ) + oct.offsetY);
+                pz = wrapMod256(oct.offsetZ);
+            } else {
+                px = wrapMod256(wrapMojang(originBlockX * oct.freqXZ) + oct.offsetX);
+                py = wrapMod256(oct.offsetY);
+                pz = wrapMod256(wrapMojang(originBlockZ * oct.freqXZ) + oct.offsetZ);
+            }
+            dst.put(pos++, Float.floatToRawIntBits((float) px));
+            dst.put(pos++, Float.floatToRawIntBits((float) py));
+            dst.put(pos++, Float.floatToRawIntBits((float) pz));
+            dst.put(pos++, 0);
+        }
+    }
+
+    private static double wrapMojang(double value) {
+        return value - Math.floor(value / ROUND_OFF + 0.5) * ROUND_OFF;
+    }
+
+    private static double wrapMod256(double value) {
+        double m = value % 256.0;
+        return m < 0.0 ? m + 256.0 : m;
+    }
+}
