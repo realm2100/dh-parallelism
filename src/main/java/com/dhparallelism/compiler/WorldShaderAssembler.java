@@ -256,7 +256,6 @@ public final class WorldShaderAssembler {
         sb.append(router.evalColumn2DGlsl()).append("\n");
         sb.append(router.evalCellCoreGlsl()).append("\n");
         sb.append(router.evalCellAuxGlsl()).append("\n");
-        sb.append(router.evalFinalDensityGlsl()).append("\n");
         sb.append(router.evalDepthGlsl()).append("\n");
 
         // Compiled MaterialRules
@@ -1347,37 +1346,6 @@ public final class WorldShaderAssembler {
                     bool useCellGrid = USE_CELL_GRID && (blockStep < CELL_X)
                             && (cornersX <= MAX_CORNERS_1D) && (cornersZ <= MAX_CORNERS_1D);
 
-                    if (useCellGrid) {
-                        int totalCornersXZ = cornersX * cornersZ;
-                        if (localIdx < totalCornersXZ) {
-                            int cx = localIdx % cornersX;
-                            int cz = localIdx / cornersX;
-                            int cwx = baseCellX + cx * CELL_X;
-                            int cwz = baseCellZ + cz * CELL_Z;
-                            s_cornerCol2D[localIdx] = evalColumn2D(float(cwx - g_originX), float(cwz - g_originZ), cwx, cwz);
-                        }
-                        barrier();
-
-                        int totalSamples = totalCornersXZ * CELL_SLICES_Y;
-                        for (int idx = localIdx; idx < totalSamples; idx += 64) {
-                            int cy = idx % CELL_SLICES_Y;
-                            int cIdx = idx / CELL_SLICES_Y;
-                            int cx = cIdx % cornersX;
-                            int cz = cIdx / cornersX;
-                            int cwx = baseCellX + cx * CELL_X;
-                            int cwz = baseCellZ + cz * CELL_Z;
-                            int cwy = MIN_Y + cy * CELL_Y;
-                            float clx = float(cwx - g_originX);
-                            float clz = float(cwz - g_originZ);
-                            Column2D cc = s_cornerCol2D[cIdx];
-                            s_cellCore[idx] = evalCellCore3D(clx, float(cwy), clz, cwx, cwy, cwz, cc);
-                            if (HAS_CELL_AUX) {
-                                s_cellAux[idx] = clamp(evalCellAux3D(clx, float(cwy), clz, cwx, cwy, cwz, cc), -1.0, 1.0);
-                            }
-                        }
-                        barrier();
-                    }
-
                     bool activeCol = (colX < params.gridWidth && colZ < params.gridWidth);
 
                     int localBlockX = colX * blockStep;
@@ -1387,156 +1355,215 @@ public final class WorldShaderAssembler {
                     float lx = float(localBlockX);
                     float lz = float(localBlockZ);
 
+                    // 1. SINGLE call site for evalColumn2D (avoids 3x driver OCG/SPIR-V inlining bloat!)
+                    int totalCornersXZ = cornersX * cornersZ;
+                    bool do2d = useCellGrid ? (localIdx < totalCornersXZ) : activeCol;
+                    int q2x = wx;
+                    int q2z = wz;
+                    if (useCellGrid && do2d) {
+                        q2x = baseCellX + (localIdx % cornersX) * CELL_X;
+                        q2z = baseCellZ + (localIdx / cornersX) * CELL_Z;
+                    }
                     Column2D col2d;
-                    Column2D biomeCol2d;
+                    if (do2d) {
+                        col2d = evalColumn2D(float(q2x - g_originX), float(q2z - g_originZ), q2x, q2z);
+                        if (useCellGrid) {
+                            s_cornerCol2D[localIdx] = col2d;
+                        }
+                    }
+                    if (useCellGrid) {
+                        barrier();
+                    }
+
+                    // 2. SINGLE call site for evalCellCore3D + evalCellAux3D (avoids 3x driver OCG inlining bloat!)
                     int spanBot[MAX_SOLID_SPANS];
                     int spanTop[MAX_SOLID_SPANS];
                     int spanCount = 0;
 
-                    if (activeCol) {
+                    int totalSamples = totalCornersXZ * CELL_SLICES_Y;
+                    int coarseSteps = WORLD_HEIGHT / STEP_Y + 1;
+                    int loopLimit = useCellGrid ? max(0, (totalSamples - localIdx + 63) / 64) : (activeCol ? coarseSteps : 0);
+                    float prevD = 0.0;
+                    bool coarseInSolid = false;
+                    int coarseSpanStart = 0;
+
+                    for (int iter = 0; iter < loopLimit; iter++) {
+                        int sWx;
+                        int sWy;
+                        int sWz;
+                        Column2D sCol2d;
+                        int cellSampleIdx = 0;
+                        int relY = 0;
+
                         if (useCellGrid) {
-                            int cx0 = (floorDiv(wx, CELL_X) * CELL_X - baseCellX) / CELL_X;
-                            int cz0 = (floorDiv(wz, CELL_Z) * CELL_Z - baseCellZ) / CELL_Z;
-                            int cx1 = min(cornersX - 1, cx0 + 1);
-                            int cz1 = min(cornersZ - 1, cz0 + 1);
-                            float fx = float(wx - (baseCellX + cx0 * CELL_X)) * (1.0 / float(CELL_X));
-                            float fz = float(wz - (baseCellZ + cz0 * CELL_Z)) * (1.0 / float(CELL_Z));
+                            cellSampleIdx = localIdx + iter * 64;
+                            int cy = cellSampleIdx % CELL_SLICES_Y;
+                            int cIdx = cellSampleIdx / CELL_SLICES_Y;
+                            int cx = cIdx % cornersX;
+                            int cz = cIdx / cornersX;
+                            sWx = baseCellX + cx * CELL_X;
+                            sWz = baseCellZ + cz * CELL_Z;
+                            sWy = MIN_Y + cy * CELL_Y;
+                            sCol2d = s_cornerCol2D[cIdx];
+                        } else {
+                            relY = min(iter * STEP_Y, WORLD_HEIGHT);
+                            sWx = wx;
+                            sWz = wz;
+                            sWy = MIN_Y + relY;
+                            sCol2d = col2d;
+                        }
 
-                            int c00 = cz0 * cornersX + cx0;
-                            int c10 = cz0 * cornersX + cx1;
-                            int c01 = cz1 * cornersX + cx0;
-                            int c11 = cz1 * cornersX + cx1;
+                        float sLx = float(sWx - g_originX);
+                        float sLz = float(sWz - g_originZ);
+                        float coreVal = evalCellCore3D(sLx, float(sWy), sLz, sWx, sWy, sWz, sCol2d);
+                        float auxVal = 1.0;
+                        if (HAS_CELL_AUX && (useCellGrid || coreVal > 0.0)) {
+                            auxVal = clamp(evalCellAux3D(sLx, float(sWy), sLz, sWx, sWy, sWz, sCol2d), -1.0, 1.0);
+                        }
 
-                            if (fx == 0.0 && fz == 0.0) {
-                                col2d = s_cornerCol2D[c00];
-                            } else {
-                                col2d = evalColumn2D(lx, lz, wx, wz);
-                            }
-                            // Exact quart-snapped climate (QuartPos.toBlock(qx, qz)) matches vanilla Chunk.fillBiomes 100%!
-                            biomeCol2d = (CELL_X == 4) ? s_cornerCol2D[c00] : col2d;
-
-                            int b00 = c00 * CELL_SLICES_Y;
-                            int b10 = c10 * CELL_SLICES_Y;
-                            int b01 = c01 * CELL_SLICES_Y;
-                            int b11 = c11 * CELL_SLICES_Y;
-
-                            bool inSolid = false;
-                            int curSpanStart = 0;
-                            float corePrev = mix(mix(s_cellCore[b00], s_cellCore[b10], fx),
-                                                 mix(s_cellCore[b01], s_cellCore[b11], fx), fz);
-                            float auxPrev = 1.0;
+                        if (useCellGrid) {
+                            s_cellCore[cellSampleIdx] = coreVal;
                             if (HAS_CELL_AUX) {
-                                auxPrev = mix(mix(s_cellAux[b00], s_cellAux[b10], fx),
-                                              mix(s_cellAux[b01], s_cellAux[b11], fx), fz);
-                            }
-
-                            for (int cy = 0; cy < CELL_SLICES_Y - 1; cy++) {
-                                float coreNext = mix(mix(s_cellCore[b00 + cy + 1], s_cellCore[b10 + cy + 1], fx),
-                                                     mix(s_cellCore[b01 + cy + 1], s_cellCore[b11 + cy + 1], fx), fz);
-                                float auxNext = 1.0;
-                                if (HAS_CELL_AUX) {
-                                    auxNext = mix(mix(s_cellAux[b00 + cy + 1], s_cellAux[b10 + cy + 1], fx),
-                                                  mix(s_cellAux[b01 + cy + 1], s_cellAux[b11 + cy + 1], fx), fz);
-                                }
-
-                                int cellBaseRel = cy * CELL_Y;
-                                if (corePrev <= 0.0 && coreNext <= 0.0) {
-                                    if (inSolid) {
-                                        if (cellBaseRel > curSpanStart) {
-                                            if (spanCount < MAX_SOLID_SPANS) {
-                                                spanBot[spanCount] = curSpanStart;
-                                                spanTop[spanCount] = cellBaseRel;
-                                                spanCount++;
-                                            } else {
-                                                spanTop[MAX_SOLID_SPANS - 1] = cellBaseRel;
-                                            }
-                                        }
-                                        inSolid = false;
-                                    }
-                                } else if (corePrev > 0.0 && coreNext > 0.0 && (!HAS_CELL_AUX || (auxPrev > 0.0 && auxNext > 0.0))) {
-                                    if (!inSolid) {
-                                        curSpanStart = cellBaseRel;
-                                        inSolid = true;
-                                    }
-                                } else {
-                                    for (int subY = 0; subY < CELL_Y; subY++) {
-                                        int relY = cellBaseRel + subY;
-                                        float fy = float(subY) * (1.0 / float(CELL_Y));
-                                        bool nowSolid = (mix(corePrev, coreNext, fy) > 0.0);
-                                        if (nowSolid && HAS_CELL_AUX) {
-                                            nowSolid = (mix(auxPrev, auxNext, fy) > 0.0);
-                                        }
-                                        if (nowSolid != inSolid) {
-                                            if (inSolid) {
-                                                if (relY > curSpanStart) {
-                                                    if (spanCount < MAX_SOLID_SPANS) {
-                                                        spanBot[spanCount] = curSpanStart;
-                                                        spanTop[spanCount] = relY;
-                                                        spanCount++;
-                                                    } else {
-                                                        spanTop[MAX_SOLID_SPANS - 1] = relY;
-                                                    }
-                                                }
-                                            } else {
-                                                curSpanStart = relY;
-                                            }
-                                            inSolid = nowSolid;
-                                        }
-                                    }
-                                }
-                                corePrev = coreNext;
-                                auxPrev = auxNext;
-                            }
-                            if (inSolid && WORLD_HEIGHT > curSpanStart) {
-                                if (spanCount < MAX_SOLID_SPANS) {
-                                    spanBot[spanCount] = curSpanStart;
-                                    spanTop[spanCount] = WORLD_HEIGHT;
-                                    spanCount++;
-                                } else {
-                                    spanTop[MAX_SOLID_SPANS - 1] = WORLD_HEIGHT;
-                                }
+                                s_cellAux[cellSampleIdx] = auxVal;
                             }
                         } else {
-                            // Coarse LODs (blockStep >= CELL_X, already aligned to horizontal cell vertices) or fallback
-                            col2d = evalColumn2D(lx, lz, wx, wz);
-                            biomeCol2d = col2d;
-                            float prevD = evalFinalDensity3D(lx, float(MIN_Y), lz, wx, MIN_Y, wz, col2d);
-                            bool inSolid = (prevD > 0.0);
-                            int curSpanStart = 0;
-
-                            for (int relY = STEP_Y; relY <= WORLD_HEIGHT; relY += STEP_Y) {
-                                int wy = MIN_Y + relY;
-                                float d = evalFinalDensity3D(lx, float(wy), lz, wx, wy, wz, col2d);
-                                bool nowSolid = (d > 0.0);
-                                if (nowSolid != inSolid) {
-                                    float denom = prevD - d;
-                                    float t = abs(denom) > 1e-6 ? clamp(prevD / denom, 0.0, 1.0) : 0.5;
-                                    int splitRel = clamp((relY - STEP_Y) + int(round(t * float(STEP_Y))), 0, WORLD_HEIGHT);
-                                    if (inSolid) {
-                                        if (splitRel > curSpanStart) {
-                                            if (spanCount < MAX_SOLID_SPANS) {
-                                                spanBot[spanCount] = curSpanStart;
-                                                spanTop[spanCount] = splitRel;
-                                                spanCount++;
-                                            } else {
-                                                spanTop[MAX_SOLID_SPANS - 1] = splitRel;
-                                            }
+                            float d = HAS_CELL_AUX ? min(coreVal, auxVal) : coreVal;
+                            bool nowSolid = (d > 0.0);
+                            if (iter == 0) {
+                                coarseInSolid = nowSolid;
+                                coarseSpanStart = 0;
+                            } else if (nowSolid != coarseInSolid) {
+                                float denom = prevD - d;
+                                float t = abs(denom) > 1e-6 ? clamp(prevD / denom, 0.0, 1.0) : 0.5;
+                                int splitRel = clamp((relY - STEP_Y) + int(round(t * float(STEP_Y))), 0, WORLD_HEIGHT);
+                                if (coarseInSolid) {
+                                    if (splitRel > coarseSpanStart) {
+                                        if (spanCount < MAX_SOLID_SPANS) {
+                                            spanBot[spanCount] = coarseSpanStart;
+                                            spanTop[spanCount] = splitRel;
+                                            spanCount++;
+                                        } else {
+                                            spanTop[MAX_SOLID_SPANS - 1] = splitRel;
                                         }
-                                    } else {
-                                        curSpanStart = splitRel;
                                     }
-                                    inSolid = nowSolid;
-                                }
-                                prevD = d;
-                            }
-                            if (inSolid && WORLD_HEIGHT > curSpanStart) {
-                                if (spanCount < MAX_SOLID_SPANS) {
-                                    spanBot[spanCount] = curSpanStart;
-                                    spanTop[spanCount] = WORLD_HEIGHT;
-                                    spanCount++;
                                 } else {
-                                    spanTop[MAX_SOLID_SPANS - 1] = WORLD_HEIGHT;
+                                    coarseSpanStart = splitRel;
                                 }
+                                coarseInSolid = nowSolid;
+                            }
+                            prevD = d;
+                        }
+                    }
+
+                    if (useCellGrid) {
+                        barrier();
+                    } else if (activeCol && coarseInSolid && WORLD_HEIGHT > coarseSpanStart) {
+                        if (spanCount < MAX_SOLID_SPANS) {
+                            spanBot[spanCount] = coarseSpanStart;
+                            spanTop[spanCount] = WORLD_HEIGHT;
+                            spanCount++;
+                        } else {
+                            spanTop[MAX_SOLID_SPANS - 1] = WORLD_HEIGHT;
+                        }
+                    }
+
+                    Column2D biomeCol2d = col2d;
+                    if (activeCol && useCellGrid) {
+                        int cx0 = (floorDiv(wx, CELL_X) * CELL_X - baseCellX) / CELL_X;
+                        int cz0 = (floorDiv(wz, CELL_Z) * CELL_Z - baseCellZ) / CELL_Z;
+                        int cx1 = min(cornersX - 1, cx0 + 1);
+                        int cz1 = min(cornersZ - 1, cz0 + 1);
+                        float fx = float(wx - (baseCellX + cx0 * CELL_X)) * (1.0 / float(CELL_X));
+                        float fz = float(wz - (baseCellZ + cz0 * CELL_Z)) * (1.0 / float(CELL_Z));
+
+                        int c00 = cz0 * cornersX + cx0;
+                        int c10 = cz0 * cornersX + cx1;
+                        int c01 = cz1 * cornersX + cx0;
+                        int c11 = cz1 * cornersX + cx1;
+
+                        // Exact quart-snapped climate/surface column (QuartPos.toBlock(qx, qz)) matches vanilla 100%!
+                        col2d = s_cornerCol2D[c00];
+                        biomeCol2d = col2d;
+
+                        int b00 = c00 * CELL_SLICES_Y;
+                        int b10 = c10 * CELL_SLICES_Y;
+                        int b01 = c01 * CELL_SLICES_Y;
+                        int b11 = c11 * CELL_SLICES_Y;
+
+                        bool inSolid = false;
+                        int curSpanStart = 0;
+                        float corePrev = mix(mix(s_cellCore[b00], s_cellCore[b10], fx),
+                                             mix(s_cellCore[b01], s_cellCore[b11], fx), fz);
+                        float auxPrev = 1.0;
+                        if (HAS_CELL_AUX) {
+                            auxPrev = mix(mix(s_cellAux[b00], s_cellAux[b10], fx),
+                                          mix(s_cellAux[b01], s_cellAux[b11], fx), fz);
+                        }
+
+                        for (int cy = 0; cy < CELL_SLICES_Y - 1; cy++) {
+                            float coreNext = mix(mix(s_cellCore[b00 + cy + 1], s_cellCore[b10 + cy + 1], fx),
+                                                 mix(s_cellCore[b01 + cy + 1], s_cellCore[b11 + cy + 1], fx), fz);
+                            float auxNext = 1.0;
+                            if (HAS_CELL_AUX) {
+                                auxNext = mix(mix(s_cellAux[b00 + cy + 1], s_cellAux[b10 + cy + 1], fx),
+                                              mix(s_cellAux[b01 + cy + 1], s_cellAux[b11 + cy + 1], fx), fz);
+                            }
+
+                            int cellBaseRel = cy * CELL_Y;
+                            if (corePrev <= 0.0 && coreNext <= 0.0) {
+                                if (inSolid) {
+                                    if (cellBaseRel > curSpanStart) {
+                                        if (spanCount < MAX_SOLID_SPANS) {
+                                            spanBot[spanCount] = curSpanStart;
+                                            spanTop[spanCount] = cellBaseRel;
+                                            spanCount++;
+                                        } else {
+                                            spanTop[MAX_SOLID_SPANS - 1] = cellBaseRel;
+                                        }
+                                    }
+                                    inSolid = false;
+                                }
+                            } else if (corePrev > 0.0 && coreNext > 0.0 && (!HAS_CELL_AUX || (auxPrev > 0.0 && auxNext > 0.0))) {
+                                if (!inSolid) {
+                                    curSpanStart = cellBaseRel;
+                                    inSolid = true;
+                                }
+                            } else {
+                                for (int subY = 0; subY < CELL_Y; subY++) {
+                                    int relY = cellBaseRel + subY;
+                                    float fy = float(subY) * (1.0 / float(CELL_Y));
+                                    bool nowSolid = (mix(corePrev, coreNext, fy) > 0.0);
+                                    if (nowSolid && HAS_CELL_AUX) {
+                                        nowSolid = (mix(auxPrev, auxNext, fy) > 0.0);
+                                    }
+                                    if (nowSolid != inSolid) {
+                                        if (inSolid) {
+                                            if (relY > curSpanStart) {
+                                                if (spanCount < MAX_SOLID_SPANS) {
+                                                    spanBot[spanCount] = curSpanStart;
+                                                    spanTop[spanCount] = relY;
+                                                    spanCount++;
+                                                } else {
+                                                    spanTop[MAX_SOLID_SPANS - 1] = relY;
+                                                }
+                                            }
+                                        } else {
+                                            curSpanStart = relY;
+                                        }
+                                        inSolid = nowSolid;
+                                    }
+                                }
+                            }
+                            corePrev = coreNext;
+                            auxPrev = auxNext;
+                        }
+                        if (inSolid && WORLD_HEIGHT > curSpanStart) {
+                            if (spanCount < MAX_SOLID_SPANS) {
+                                spanBot[spanCount] = curSpanStart;
+                                spanTop[spanCount] = WORLD_HEIGHT;
+                                spanCount++;
+                            } else {
+                                spanTop[MAX_SOLID_SPANS - 1] = WORLD_HEIGHT;
                             }
                         }
                     }
@@ -1577,16 +1604,22 @@ public final class WorldShaderAssembler {
                     writer.lastSky = 0u;
                     writer.lastBlkLight = 0u;
 
-                    // Base biome evaluated at exact Minecraft quart coordinates (QuartPos.toBlock(qx, qy, qz))
+                    // Base biome + per-span biomes evaluated via a SINGLE classifyBiome call site
+                    // at exact Minecraft quart coordinates (QuartPos.toBlock(qx, qy, qz))
                     int qxBlk = floorDiv(wx, 4) * 4;
                     int qzBlk = floorDiv(wz, 4) * 4;
                     float qlx = float(qxBlk - g_originX);
                     float qlz = float(qzBlk - g_originZ);
                     int refY = clamp(max(prelimSurface, SEA_LEVEL), MIN_Y, MIN_Y + WORLD_HEIGHT - 1);
-                    int qRefY = clamp(floorDiv(refY, 4) * 4, MIN_Y, MIN_Y + WORLD_HEIGHT - 4);
-                    float refDepth = evalDepth3D(qlx, float(qRefY), qlz, qxBlk, qRefY, qzBlk, biomeCol2d);
-                    uint skyBiome = classifyBiome(qxBlk, qRefY, qzBlk, biomeCol2d.temperature, biomeCol2d.vegetation,
-                            biomeCol2d.continents, biomeCol2d.erosion, refDepth, biomeCol2d.ridges);
+                    uint spanBiomes[MAX_SOLID_SPANS + 1];
+                    for (int bi = 0; bi <= spanCount; bi++) {
+                        int sampleY = (bi == spanCount) ? refY : (MIN_Y + spanTop[bi] - 1);
+                        int qSampleY = clamp(floorDiv(sampleY, 4) * 4, MIN_Y, MIN_Y + WORLD_HEIGHT - 4);
+                        float sampleDepth = evalDepth3D(qlx, float(qSampleY), qlz, qxBlk, qSampleY, qzBlk, biomeCol2d);
+                        spanBiomes[bi] = classifyBiome(qxBlk, qSampleY, qzBlk, biomeCol2d.temperature, biomeCol2d.vegetation,
+                                biomeCol2d.continents, biomeCol2d.erosion, sampleDepth, biomeCol2d.ridges);
+                    }
+                    uint skyBiome = spanBiomes[spanCount];
 
                     int cursorRel = WORLD_HEIGHT;
                     bool seenSolid = false;
@@ -1594,13 +1627,7 @@ public final class WorldShaderAssembler {
                     for (int s = spanCount - 1; s >= 0; s--) {
                         int sTop = spanTop[s];
                         int sBot = spanBot[s];
-
-                        // Classify biome at exact quart coordinates of the top of this solid span
-                        int spanTopY = MIN_Y + sTop - 1;
-                        int qTopY = clamp(floorDiv(spanTopY, 4) * 4, MIN_Y, MIN_Y + WORLD_HEIGHT - 4);
-                        float topDepth = evalDepth3D(qlx, float(qTopY), qlz, qxBlk, qTopY, qzBlk, biomeCol2d);
-                        uint spanBiome = classifyBiome(qxBlk, qTopY, qzBlk, biomeCol2d.temperature, biomeCol2d.vegetation,
-                                biomeCol2d.continents, biomeCol2d.erosion, topDepth, biomeCol2d.ridges);
+                        uint spanBiome = spanBiomes[s];
 
                         int waterH = (ENABLE_FLUID && sTop < SEA_LEVEL_REL) ? SEA_LEVEL : -2147483648;
                         int spanH = sTop - sBot;

@@ -72,6 +72,7 @@ public final class ClientMultiplayerLodManager {
     private long lastChatLogProgressMs = 0L;
 
     private volatile WorkerSession activeMultiplayerSession = null;
+    private volatile boolean multiplayerWorkerStarting = false;
     private volatile Thread singleplayerLookaheadThread = null;
     private volatile boolean singleplayerLookaheadRunning = false;
     private final AtomicLong sessionEpoch = new AtomicLong(0);
@@ -181,18 +182,21 @@ public final class ClientMultiplayerLodManager {
             return;
         }
 
-        if (activeMultiplayerSession != null && !activeMultiplayerSession.stopped) {
+        if (multiplayerWorkerStarting || (activeMultiplayerSession != null && !activeMultiplayerSession.stopped)) {
             return;
         }
 
-        // Try saved seed automatically once per session
+        // Try saved seed automatically once enough client chunks have loaded
         if (!autoSeedAttempted) {
-            autoSeedAttempted = true;
             MultiplayerSeedStore.SeedEntry saved = seedStore.getEntry(serverKey);
             if (saved != null) {
-                applyMultiplayerSeed(mc, saved.seed, saved.forced, true);
+                boolean resolved = applyMultiplayerSeed(mc, saved.seed, saved.forced, true);
+                if (resolved) {
+                    autoSeedAttempted = true;
+                }
                 return;
             }
+            autoSeedAttempted = true;
         }
 
         // Prompt the user once in chat with a clickable command suggestion
@@ -286,14 +290,14 @@ public final class ClientMultiplayerLodManager {
         }
     }
 
-    private void applyMultiplayerSeed(Minecraft mc, long seed, boolean force, boolean silentAuto) {
+    private boolean applyMultiplayerSeed(Minecraft mc, long seed, boolean force, boolean silentAuto) {
         ClientLevel level = mc.level;
         if (level == null || mc.player == null) {
-            return;
+            return false;
         }
         WorldGeneratorManager manager = DhParallelismMod.getManager();
         if (manager == null) {
-            return;
+            return false;
         }
         DhParallelismConfig config = manager.getConfig();
 
@@ -303,14 +307,14 @@ public final class ClientMultiplayerLodManager {
                 sendChat(mc, Component.literal("[DH Parallelism] Distant Horizons client level is not loaded yet. Try again in a moment.")
                         .withStyle(ChatFormatting.RED));
             }
-            return;
+            return false;
         }
         if (dhLevel instanceof DhClientLevel clientOnly && clientOnly.shouldDoWorldGen()) {
             if (!silentAuto) {
                 sendChat(mc, Component.literal("[DH Parallelism] This server already has Distant Horizons installed; server-side DH handles LODs.")
                         .withStyle(ChatFormatting.YELLOW));
             }
-            return;
+            return true;
         }
 
         ResourceKey<Level> dimension = level.dimension();
@@ -320,7 +324,7 @@ public final class ClientMultiplayerLodManager {
                 sendChat(mc, Component.literal("[DH Parallelism] Client-side GPU seed generation supports vanilla Overworld, Nether, and End dimensions (current: "
                         + dimension.identifier() + ").").withStyle(ChatFormatting.RED));
             }
-            return;
+            return true;
         }
 
         SeedVerifier.DimensionWorldgen worldgen = optWorldgen.get();
@@ -332,7 +336,7 @@ public final class ClientMultiplayerLodManager {
                 sendChat(mc, Component.literal("[DH Parallelism] " + check.summary())
                         .withStyle(ChatFormatting.YELLOW));
             }
-            return;
+            return false;
         }
 
         if (!check.terrainMatched() && !force) {
@@ -340,11 +344,13 @@ public final class ClientMultiplayerLodManager {
                     + check.summary() + ") — either the seed is incorrect or this server uses custom worldgen. Run '/dhparallelism seed "
                     + seed + " force' to generate anyway.")
                     .withStyle(ChatFormatting.RED));
-            return;
+            return true;
         }
 
         String serverKey = resolveServerKey(mc);
         seedStore.putSeed(serverKey, seed, force);
+        promptedForSeed = true;
+        autoSeedAttempted = true;
 
         int dhRd = getDhRenderDistanceChunks();
         int effectiveBuf = computeEffectiveLookahead(dhRd, config);
@@ -355,6 +361,7 @@ public final class ClientMultiplayerLodManager {
         )).withStyle(ChatFormatting.GREEN));
 
         startMultiplayerWorker(mc, serverKey, dimension.identifier().toString(), seed, worldgen, dhLevel, manager);
+        return true;
     }
 
     private synchronized void startMultiplayerWorker(
@@ -368,11 +375,23 @@ public final class ClientMultiplayerLodManager {
     ) {
         stopMultiplayerWorker();
         long epoch = sessionEpoch.incrementAndGet();
+        multiplayerWorkerStarting = true;
         DhParallelismConfig config = manager.getConfig();
 
         Thread launcher = new Thread(() -> {
+            long compileStartNanos = System.nanoTime();
             VulkanComputeContext vk = manager.getOrInitVulkan();
-            if (vk == null || epoch != sessionEpoch.get()) {
+            if (epoch != sessionEpoch.get()) {
+                return;
+            }
+            if (vk == null) {
+                multiplayerWorkerStarting = false;
+                String reason = manager.getGpuSummary();
+                DhParallelismMod.LOGGER.error("Client-side multiplayer GPU LOD generator aborted: Vulkan {}", reason);
+                mc.execute(() -> sendChat(mc, Component.literal(
+                        "[DH Parallelism] Could not initialize Vulkan compute GPU (" + reason
+                                + "). Update your GPU drivers or check latest.log.")
+                        .withStyle(ChatFormatting.RED)));
                 return;
             }
             GpuLodWorldGenerator generator = null;
@@ -396,16 +415,31 @@ public final class ClientMultiplayerLodManager {
                         return;
                     }
                     activeMultiplayerSession = session;
+                    multiplayerWorkerStarting = false;
                     session.workerThread = Thread.currentThread();
                 }
 
+                double compileSec = (System.nanoTime() - compileStartNanos) / 1_000_000_000.0;
+                String gpuShort = generator.getShortGpuName();
                 DhParallelismMod.LOGGER.info(
-                        "Started client-side multiplayer GPU LOD generator for {} on {} (seed={})",
-                        dimId, vk.getDeviceName(), seed);
+                        "Started client-side multiplayer GPU LOD generator for {} on {} in {}s (seed={})",
+                        dimId, vk.getDeviceName(), String.format(Locale.ROOT, "%.1f", compileSec), seed);
+                mc.execute(() -> sendChat(mc, Component.literal(String.format(
+                        Locale.ROOT,
+                        "[DH Parallelism] GPU shader ready on %s (%.1fs) — generating LODs...",
+                        gpuShort, compileSec
+                )).withStyle(ChatFormatting.GREEN)));
 
                 runMultiplayerGenerationLoop(mc, session, config);
             } catch (Throwable t) {
+                if (epoch == sessionEpoch.get()) {
+                    multiplayerWorkerStarting = false;
+                }
                 DhParallelismMod.LOGGER.error("Client-side multiplayer GPU LOD generator error in {}", dimId, t);
+                String errText = t.getClass().getSimpleName() + (t.getMessage() != null ? ": " + t.getMessage() : "");
+                mc.execute(() -> sendChat(mc, Component.literal(
+                        "[DH Parallelism] GPU LOD generator failed (" + errText + "). Check latest.log.")
+                        .withStyle(ChatFormatting.RED)));
                 if (generator != null) {
                     try {
                         generator.close();
@@ -933,6 +967,7 @@ public final class ClientMultiplayerLodManager {
     }
 
     private synchronized void stopMultiplayerWorker() {
+        multiplayerWorkerStarting = false;
         WorkerSession s = activeMultiplayerSession;
         activeMultiplayerSession = null;
         if (s != null) {

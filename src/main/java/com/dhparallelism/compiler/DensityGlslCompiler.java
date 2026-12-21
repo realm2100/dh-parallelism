@@ -162,7 +162,10 @@ public final class DensityGlslCompiler {
             Map<DensityFunction, String> local3D = new IdentityHashMap<>();
             finalExpr = compileExpr3D(router.finalDensity(), "lx", "y", "lz", "wx", "wy", "wz",
                     true, finalDensityBody, local3D);
-            cellCoreSb.append("float evalCellCore3D(float lx, float y, float lz, int wx, int wy, int wz, Column2D c) { return 0.0; }\n");
+            cellCoreSb.append("float evalCellCore3D(float lx, float y, float lz, int wx, int wy, int wz, Column2D c) {\n");
+            cellCoreSb.append(finalDensityBody);
+            cellCoreSb.append("    return ").append(finalExpr).append(";\n");
+            cellCoreSb.append("}\n");
             cellAuxSb.append("float evalCellAux3D(float lx, float y, float lz, int wx, int wy, int wz, Column2D c) { return 1.0; }\n");
         }
 

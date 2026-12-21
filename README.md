@@ -40,7 +40,7 @@ Benchmarked on **Minecraft 26.4 Overworld** using an **NVIDIA GeForce RTX 5070 T
 | **GPU `StepTerrain`** (`STEP_Y=2`, exact `MaterialRule` + `isSteep`) | `1.68 ms` | **21,401 chunks/s** | Feeds straight into vanilla CPU `StepFeatures` |
 | **Underground Feature Filter** (LOD-only) | — | Skips **69.1%** of placed features | Skips `1,843 / 2,667` buried ores/dungeons/geodes/dripstone across 57 biomes; keeps all `824` surface features |
 
-> **First-Time Shader Compilation:** Compiling the live Overworld worldgen AST to SPIR-V takes ~13.7 s once per unique worldgen graph (~1.4 s Nether, ~1.0 s End), with live progress shown on the world loading screen. Subsequent loads hit the SHA-256 disk cache in `config/dh-parallelism-cache/` and initialize in milliseconds.
+> **First-Time Shader Compilation:** Compiling the live Overworld worldgen AST to SPIR-V takes ~0.1 s (~441 KB SPIR-V) plus a one-time GPU driver pipeline compile (~5–10 s Overworld, <1 s Nether/End), with live progress shown on the world loading screen. Subsequent loads hit the SHA-256 SPIR-V and Vulkan pipeline caches in `config/dh-parallelism-cache/` and initialize in milliseconds.
 
 ---
 
@@ -98,7 +98,7 @@ All quantitative parity checks below are automated in `VulkanLodGeneratorTest` a
 ./gradlew build
 ```
 
-The built mod JAR is placed in `build/libs/dh-parallelism-2.0.2.jar`.
+The built mod JAR is placed in `build/libs/dh-parallelism-2.1.0.jar`.
 
 ---
 

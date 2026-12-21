@@ -50,8 +50,11 @@ public final class GlslToSpirvCompiler {
         ByteBuffer entryBuf = MemoryUtil.memUTF8("main", true);
         long result = MemoryUtil.NULL;
         try {
+            // Use optimization_level_zero: shaderc's -O exhaustively inlines all helpers, bloating
+            // Overworld SPIR-V to ~3.8 MB and stalling vkCreateComputePipelines for 15-120+ seconds
+            // on older CPUs/drivers. The GPU Vulkan driver's own backend compiler optimizes SPIR-V.
             Shaderc.shaderc_compile_options_set_optimization_level(
-                    options, Shaderc.shaderc_optimization_level_performance);
+                    options, Shaderc.shaderc_optimization_level_zero);
             Shaderc.shaderc_compile_options_set_target_env(
                     options, Shaderc.shaderc_target_env_vulkan, Shaderc.shaderc_env_version_vulkan_1_1);
             Shaderc.shaderc_compile_options_set_target_spirv(
