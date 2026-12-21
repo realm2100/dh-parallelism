@@ -229,6 +229,10 @@ public final class ClientMultiplayerLodManager {
         promptedForSeed = false;
         warnedHighRd = false;
         autoSeedAttempted = false;
+        WorldGeneratorManager manager = DhParallelismMod.getManager();
+        if (manager != null) {
+            manager.getMetrics().reset();
+        }
     }
 
     /**
@@ -580,8 +584,10 @@ public final class ClientMultiplayerLodManager {
 
             // Collect candidate existing sections whose timestamps haven't been verified complete yet,
             // sorted closest-to-player first so visible holes around the player vanish immediately.
+            // Strictly bounded to radiusChunks so outer applyToParent edge sections beyond target radius
+            // aren't chased into an extra halo of coarse detail-4 generations.
             List<long[]> candidates = new ArrayList<>();
-            long maxR2 = (long) (radiusChunks + chunksPerSection) * (radiusChunks + chunksPerSection);
+            long maxR2 = (long) radiusChunks * radiusChunks;
             for (Map.Entry<Long, Long> entry : existingMap.entrySet()) {
                 long pos = entry.getKey();
                 Long ts = entry.getValue();
@@ -668,7 +674,7 @@ public final class ClientMultiplayerLodManager {
                 {1, Math.max(minRadiusChunks, 24), Math.min(maxRadiusChunks, 104)},
                 {2, Math.max(minRadiusChunks, 72), Math.min(maxRadiusChunks, 208)},
                 {3, Math.max(minRadiusChunks, 144), Math.min(maxRadiusChunks, 416)},
-                {4, Math.max(minRadiusChunks, 288), maxRadiusChunks + 32}
+                {4, Math.max(minRadiusChunks, 288), maxRadiusChunks}
         };
 
         List<FullDataSourceV2> batch = new ArrayList<>(GpuLodWorldGenerator.MAX_BATCH_TILES);

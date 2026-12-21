@@ -98,7 +98,7 @@ All quantitative parity checks below are automated in `VulkanLodGeneratorTest` a
 ./gradlew build
 ```
 
-The built mod JAR is placed in `build/libs/dh-parallelism-2.0.1.jar`.
+The built mod JAR is placed in `build/libs/dh-parallelism-2.0.2.jar`.
 
 ---
 

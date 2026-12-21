@@ -1155,5 +1155,42 @@ public class VulkanLodGeneratorTest {
         }
         assertFalse(ClientMultiplayerLodManager.hasUnpopulatedColumns(fullSteps),
                 "Section with all columns >= FEATURES must be treated as complete");
+
+        // 7. Real Distant Horizons SQLite repo persistence across restart/rejoin
+        java.nio.file.Path tmpDb = java.nio.file.Files.createTempFile("dhp-sqlite-test-", ".sqlite");
+        java.nio.file.Files.deleteIfExists(tmpDb);
+        long secPos = com.seibel.distanthorizons.core.pos.DhSectionPos.encode((byte) 10, -3, 5); // dataDetail=4
+        try {
+            try (var repo = new com.seibel.distanthorizons.core.sql.repo.FullDataSourceV2Repo(
+                    "jdbc:dh_sqlite", tmpDb.toFile());
+                 var ds = com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2.createEmpty(secPos)) {
+                for (int i = 0; i < colCount; i++) {
+                    ds.columnGenerationSteps.set(i, featStep);
+                    ds.dataPoints[i].add(FullDataPointUtil.encode(0, 64, 0, (byte) 15, (byte) 0));
+                }
+                ds.isEmpty = false;
+                try (var dto = com.seibel.distanthorizons.core.sql.dto.FullDataSourceV2DTO.CreateFromDataSource(
+                        ds, com.seibel.distanthorizons.api.enums.config.EDhApiDataCompressionMode.LZMA2)) {
+                    repo.save(dto);
+                }
+            }
+
+            // Reopen DB from disk (simulating Minecraft restart + server rejoin)
+            try (var reopened = new com.seibel.distanthorizons.core.sql.repo.FullDataSourceV2Repo(
+                    "jdbc:dh_sqlite", tmpDb.toFile())) {
+                var tsMap = reopened.getTimestampsForRange((byte) 10, -10, -10, 11, 11);
+                assertTrue(tsMap.containsKey(secPos), "getTimestampsForRange must find saved section after restart");
+
+                var readSteps = new it.unimi.dsi.fastutil.bytes.ByteArrayList(colCount);
+                reopened.getColumnGenerationStepForPos(secPos, readSteps);
+                assertEquals(colCount, readSteps.size(), "getColumnGenerationStepForPos must return 4096 bytes");
+                assertFalse(ClientMultiplayerLodManager.hasUnpopulatedColumns(readSteps),
+                        "Saved FEATURES section must be recognized as 100% complete after restart/rejoin");
+            }
+        } finally {
+            java.nio.file.Files.deleteIfExists(tmpDb);
+            java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(tmpDb.toString() + "-wal"));
+            java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(tmpDb.toString() + "-shm"));
+        }
     }
 }
