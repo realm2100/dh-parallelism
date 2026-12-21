@@ -1102,5 +1102,58 @@ public class VulkanLodGeneratorTest {
         assertEquals(64, ClientMultiplayerLodManager.computeEffectiveLookahead(256, cfg));
         assertEquals(64, ClientMultiplayerLodManager.computeEffectiveLookahead(512, cfg));
         assertEquals(0, ClientMultiplayerLodManager.computeEffectiveLookahead(513, cfg));
+
+        // 6. Partially-filled section hole detection & preexisting LIGHT column preservation
+        int colCount = com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2.WIDTH
+                * com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2.WIDTH;
+        byte lightStep = com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep.LIGHT.value;
+        byte featStep = com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep.FEATURES.value;
+        byte emptyStep = com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep.EMPTY.value;
+        byte downStep = com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep.DOWN_SAMPLED.value;
+
+        var partialSteps = new it.unimi.dsi.fastutil.bytes.ByteArrayList(colCount);
+        for (int i = 0; i < colCount; i++) {
+            if (i < 256) {
+                partialSteps.add(lightStep);       // 1 preexisting real visited chunk (16x16)
+            } else if (i < 512) {
+                partialSteps.add(downStep);        // coarse downsampled placeholder
+            } else {
+                partialSteps.add(emptyStep);       // unvisited holes touching the real chunk
+            }
+        }
+        assertTrue(ClientMultiplayerLodManager.hasUnpopulatedColumns(partialSteps),
+                "Section with EMPTY/DOWN_SAMPLED columns alongside LIGHT must be flagged for hole repair");
+
+        long testPos = com.seibel.distanthorizons.core.pos.DhSectionPos.encode((byte) 6, 0, 0);
+        try (var generated = com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2.createEmpty(testPos)) {
+            for (int i = 0; i < colCount; i++) {
+                generated.columnGenerationSteps.set(i, featStep);
+                generated.dataPoints[i].add(FullDataPointUtil.encode(1, 64, 0, (byte) 15, (byte) 0));
+            }
+            byte[] existingMask = new byte[colCount];
+            partialSteps.getElements(0, existingMask, 0, colCount);
+            ClientMultiplayerLodManager.maskAlreadyPopulatedColumns(generated, existingMask);
+
+            // Preexisting LIGHT columns must be masked to EMPTY (so DH skips them on merge),
+            // while DOWN_SAMPLED and EMPTY holes remain FEATURES so DH fills them!
+            for (int i = 0; i < 256; i++) {
+                assertEquals(emptyStep, generated.columnGenerationSteps.getByte(i),
+                        "Preexisting LIGHT column must be masked out to protect real visited chunks");
+                assertTrue(generated.dataPoints[i].isEmpty());
+            }
+            for (int i = 256; i < colCount; i++) {
+                assertEquals(featStep, generated.columnGenerationSteps.getByte(i),
+                        "Unpopulated hole column must keep FEATURES step to fill the hole");
+                assertEquals(1, generated.dataPoints[i].size());
+            }
+        }
+
+        // Complete section (all columns >= FEATURES) must be skipped immediately
+        var fullSteps = new it.unimi.dsi.fastutil.bytes.ByteArrayList(colCount);
+        for (int i = 0; i < colCount; i++) {
+            fullSteps.add(i < 256 ? lightStep : featStep);
+        }
+        assertFalse(ClientMultiplayerLodManager.hasUnpopulatedColumns(fullSteps),
+                "Section with all columns >= FEATURES must be treated as complete");
     }
 }

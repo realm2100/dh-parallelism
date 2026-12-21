@@ -6,6 +6,7 @@ import com.dhparallelism.config.DhParallelismConfig;
 import com.dhparallelism.generator.GpuLodWorldGenerator;
 import com.dhparallelism.generator.WorldGeneratorManager;
 import com.dhparallelism.vulkan.VulkanComputeContext;
+import com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep;
 import com.seibel.distanthorizons.api.interfaces.world.IDhApiLevelWrapper;
 import com.seibel.distanthorizons.core.api.internal.SharedApi;
 import com.seibel.distanthorizons.core.config.Config;
@@ -17,6 +18,7 @@ import com.seibel.distanthorizons.core.level.IDhClientLevel;
 import com.seibel.distanthorizons.core.level.IDhLevel;
 import com.seibel.distanthorizons.core.pos.DhSectionPos;
 import com.seibel.distanthorizons.core.world.AbstractDhWorld;
+import it.unimi.dsi.fastutil.bytes.ByteArrayList;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -29,8 +31,11 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
@@ -50,6 +55,12 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class ClientMultiplayerLodManager {
     private static final int JOIN_HANDSHAKE_GRACE_TICKS = 60; // 3 seconds for DH server handshake + chunks to arrive
     private static final int MAX_IN_FLIGHT_SQLITE_WRITES = 6;
+    private static final int SECTION_COLUMN_COUNT = FullDataSourceV2.WIDTH * FullDataSourceV2.WIDTH; // 4096
+    private static final int MAX_VERIFIED_TIMESTAMP_CACHE = 16_384;
+    /** Sentinel returned by checkNeedsGeneration when all 4096 columns are already >= FEATURES. */
+    private static final byte[] SENTINEL_ALREADY_COMPLETE = new byte[0];
+    /** Sentinel returned by checkNeedsGeneration when the entire section should be written without masking. */
+    private static final byte[] SENTINEL_GENERATE_FULL = new byte[1];
 
     private final MultiplayerSeedStore seedStore = MultiplayerSeedStore.loadDefault();
 
@@ -74,6 +85,8 @@ public final class ClientMultiplayerLodManager {
         final GpuLodWorldGenerator generator;
         final AtomicInteger generatedSections = new AtomicInteger();
         final AtomicLong lastProgressUiMs = new AtomicLong();
+        /** Worker-thread-only cache of pos -> LastModifiedUnixDateTime already verified 100% hole-free. */
+        final Map<Long, Long> verifiedCompleteTimestamps = new HashMap<>();
         volatile boolean stopped = false;
         Thread workerThread;
 
@@ -407,6 +420,7 @@ public final class ClientMultiplayerLodManager {
             return;
         }
         Semaphore writePermits = new Semaphore(MAX_IN_FLIGHT_SQLITE_WRITES);
+        ByteArrayList stepBuf = new ByteArrayList(SECTION_COLUMN_COUNT);
 
         try {
             while (!session.stopped && session.epoch == sessionEpoch.get()) {
@@ -424,17 +438,29 @@ public final class ClientMultiplayerLodManager {
                 int dhRd = getDhRenderDistanceChunks();
                 int effectiveBuf = computeEffectiveLookahead(dhRd, config);
                 int targetRadiusChunks = Math.max(16, dhRd + effectiveBuf);
-                int clientRealViewChunks = Math.max(4, mc.options.renderDistance().get());
 
-                int generatedThisPass = generateSpiralRings(
-                        session, provider, writePermits,
+                // Pass 1: Bottom-up repair of ALL preexisting partially-filled sections (detail 0 -> 4)
+                // touching previously visited chunks so no empty holes remain alongside real chunk data,
+                // and no partially-empty finer child ever propagates holes upward over coarser parents.
+                int repairedExisting = repairPartiallyFilledExistingSections(
+                        session, provider, writePermits, MAX_IN_FLIGHT_SQLITE_WRITES, stepBuf,
+                        playerChunkX, playerChunkZ, targetRadiusChunks, false
+                );
+
+                // Pass 2: Spiral outward from radius 0 (NOT client renderDistance, which may exceed server
+                // view-distance and leave a moat!). Any already-visited real LIGHT chunks are preserved
+                // column-by-column while empty/unvisited columns in the same section are cleanly filled.
+                int generatedThisPass = repairedExisting + generateSpiralRings(
+                        session, provider, writePermits, stepBuf,
                         playerChunkX, playerChunkZ,
-                        clientRealViewChunks, targetRadiusChunks,
+                        0, targetRadiusChunks,
                         config.forceDetail0Everywhere, false
                 );
 
-                // Once all rings around the player are populated, sleep lightly until player moves
-                if (generatedThisPass == 0) {
+                // Ensure all async SQLite merges from this pass finish committing before the next scan
+                if (generatedThisPass > 0) {
+                    drainWritePermits(writePermits, MAX_IN_FLIGHT_SQLITE_WRITES);
+                } else {
                     Thread.sleep(400);
                 }
             }
@@ -455,7 +481,10 @@ public final class ClientMultiplayerLodManager {
         singleplayerLookaheadRunning = true;
 
         Thread t = new Thread(() -> {
-            Semaphore writePermits = new Semaphore(4);
+            final int spPermits = 4;
+            Semaphore writePermits = new Semaphore(spPermits);
+            ByteArrayList stepBuf = new ByteArrayList(SECTION_COLUMN_COUNT);
+            WorkerSession wrapper = null;
             try {
                 while (singleplayerLookaheadRunning && epoch == sessionEpoch.get()) {
                     DhParallelismConfig config = manager.getConfig();
@@ -479,17 +508,23 @@ public final class ClientMultiplayerLodManager {
                         continue;
                     }
 
+                    if (wrapper == null || wrapper.generator != gen || wrapper.dhLevel != dhLevel) {
+                        wrapper = new WorkerSession(epoch, "singleplayer", dimId, 0L, dhLevel, gen);
+                    }
+
                     int playerCx = mc.player.chunkPosition().x();
                     int playerCz = mc.player.chunkPosition().z();
 
                     // Pre-generate only the outer lookahead ring [dhRd .. dhRd + effectiveBuf]
-                    WorkerSession wrapper = new WorkerSession(epoch, "singleplayer", dimId, 0L, dhLevel, gen);
                     int generated = generateSpiralRings(
-                            wrapper, provider, writePermits,
+                            wrapper, provider, writePermits, stepBuf,
                             playerCx, playerCz,
                             dhRd, dhRd + effectiveBuf,
                             config.forceDetail0Everywhere, true
                     );
+                    if (generated > 0) {
+                        drainWritePermits(writePermits, spPermits);
+                    }
                     Thread.sleep(generated == 0 ? 1500 : 150);
                 }
             } catch (InterruptedException ignored) {
@@ -505,14 +540,116 @@ public final class ClientMultiplayerLodManager {
     }
 
     /**
-     * Generates missing LOD sections spiralling outward from {@code (centerCx, centerCz)} between
-     * {@code minRadiusChunks} and {@code maxRadiusChunks}, choosing distance-appropriate detail levels
-     * (or detail 0 everywhere when {@code forceDetail0} is true). Never overwrites existing sections!
+     * Scans all existing sections in SQLite within {@code radiusChunks} bottom-up (detail 0 -> 4) and
+     * fills any unpopulated ({@code EMPTY} / {@code DOWN_SAMPLED}) hole columns while strictly preserving
+     * every preexisting {@code LIGHT} (real visited chunk) and {@code FEATURES} column.
+     */
+    private int repairPartiallyFilledExistingSections(
+            WorkerSession session,
+            FullDataSourceProviderV2 provider,
+            Semaphore writePermits,
+            int totalPermits,
+            ByteArrayList stepBuf,
+            int centerCx,
+            int centerCz,
+            int radiusChunks,
+            boolean singleplayerLookahead
+    ) throws InterruptedException {
+        int totalRepaired = 0;
+        List<FullDataSourceV2> batch = new ArrayList<>(GpuLodWorldGenerator.MAX_BATCH_TILES);
+        List<byte[]> batchMasks = new ArrayList<>(GpuLodWorldGenerator.MAX_BATCH_TILES);
+
+        for (byte dataDetail = 0; dataDetail <= 4; dataDetail++) {
+            if (isSessionAborted(session, singleplayerLookahead)) {
+                closeBatch(batch, batchMasks);
+                return totalRepaired;
+            }
+
+            byte sectionDetail = (byte) (DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL + dataDetail);
+            int chunksPerSection = 4 << dataDetail;
+            int minSecX = Math.floorDiv(centerCx - radiusChunks, chunksPerSection);
+            int maxSecX = Math.floorDiv(centerCx + radiusChunks, chunksPerSection);
+            int minSecZ = Math.floorDiv(centerCz - radiusChunks, chunksPerSection);
+            int maxSecZ = Math.floorDiv(centerCz + radiusChunks, chunksPerSection);
+
+            Map<Long, Long> existingMap = provider.repo.getTimestampsForRange(
+                    sectionDetail, minSecX, minSecZ, maxSecX + 1, maxSecZ + 1);
+            if (existingMap == null || existingMap.isEmpty()) {
+                continue;
+            }
+
+            // Collect candidate existing sections whose timestamps haven't been verified complete yet,
+            // sorted closest-to-player first so visible holes around the player vanish immediately.
+            List<long[]> candidates = new ArrayList<>();
+            long maxR2 = (long) (radiusChunks + chunksPerSection) * (radiusChunks + chunksPerSection);
+            for (Map.Entry<Long, Long> entry : existingMap.entrySet()) {
+                long pos = entry.getKey();
+                Long ts = entry.getValue();
+                if (ts != null && ts.equals(session.verifiedCompleteTimestamps.get(pos))) {
+                    continue;
+                }
+                int secX = DhSectionPos.getX(pos);
+                int secZ = DhSectionPos.getZ(pos);
+                long dCx = (secX * chunksPerSection + (chunksPerSection >> 1)) - (long) centerCx;
+                long dCz = (secZ * chunksPerSection + (chunksPerSection >> 1)) - (long) centerCz;
+                long dist2 = dCx * dCx + dCz * dCz;
+                if (dist2 <= maxR2) {
+                    candidates.add(new long[]{pos, dist2, ts != null ? ts : -1L});
+                }
+            }
+            if (candidates.isEmpty()) {
+                continue;
+            }
+            candidates.sort(Comparator.comparingLong(a -> a[1]));
+
+            int repairedThisDetail = 0;
+            for (long[] c : candidates) {
+                if (isSessionAborted(session, singleplayerLookahead)) {
+                    closeBatch(batch, batchMasks);
+                    return totalRepaired;
+                }
+                long pos = c[0];
+                Long ts = c[2] >= 0L ? c[2] : null;
+                byte[] mask = checkNeedsGeneration(provider, pos, ts, stepBuf, session);
+                if (mask == SENTINEL_ALREADY_COMPLETE) {
+                    continue;
+                }
+
+                batch.add(FullDataSourceV2.createEmpty(pos));
+                batchMasks.add(mask == SENTINEL_GENERATE_FULL ? null : mask);
+                if (batch.size() >= GpuLodWorldGenerator.MAX_BATCH_TILES) {
+                    int flushed = flushStandaloneBatch(session, writePermits, batch, batchMasks, dataDetail, singleplayerLookahead);
+                    repairedThisDetail += flushed;
+                    totalRepaired += flushed;
+                }
+            }
+
+            if (!batch.isEmpty()) {
+                int flushed = flushStandaloneBatch(session, writePermits, batch, batchMasks, dataDetail, singleplayerLookahead);
+                repairedThisDetail += flushed;
+                totalRepaired += flushed;
+            }
+
+            // Wait for finer detail repairs to commit before repairing parents so child->parent propagation
+            // always sees complete children.
+            if (repairedThisDetail > 0) {
+                drainWritePermits(writePermits, totalPermits);
+            }
+        }
+        return totalRepaired;
+    }
+
+    /**
+     * Generates missing LOD sections (and fills any holes in partially-filled sections) spiralling
+     * outward from {@code (centerCx, centerCz)} between {@code minRadiusChunks} and {@code maxRadiusChunks},
+     * choosing distance-appropriate detail levels (or detail 0 everywhere when {@code forceDetail0} is true).
+     * Never overwrites preexisting visited real chunks ({@code LIGHT}) or already-complete columns!
      */
     private int generateSpiralRings(
             WorkerSession session,
             FullDataSourceProviderV2 provider,
             Semaphore writePermits,
+            ByteArrayList stepBuf,
             int centerCx,
             int centerCz,
             int minRadiusChunks,
@@ -523,17 +660,19 @@ public final class ClientMultiplayerLodManager {
         int totalGenerated = 0;
 
         // Ring definitions: {dataDetail, innerChunkRadius, outerChunkRadius}
+        // Generous overlaps (>= 2x chunksPerSection) guarantee no section corner falls into a ring crack.
         int[][] rings = forceDetail0
                 ? new int[][]{{0, minRadiusChunks, maxRadiusChunks}}
                 : new int[][]{
-                {0, minRadiusChunks, Math.min(maxRadiusChunks, 32)},
-                {1, Math.max(minRadiusChunks, 28), Math.min(maxRadiusChunks, 96)},
-                {2, Math.max(minRadiusChunks, 88), Math.min(maxRadiusChunks, 192)},
-                {3, Math.max(minRadiusChunks, 176), Math.min(maxRadiusChunks, 384)},
-                {4, Math.max(minRadiusChunks, 352), maxRadiusChunks}
+                {0, minRadiusChunks, Math.min(maxRadiusChunks, 40)},
+                {1, Math.max(minRadiusChunks, 24), Math.min(maxRadiusChunks, 104)},
+                {2, Math.max(minRadiusChunks, 72), Math.min(maxRadiusChunks, 208)},
+                {3, Math.max(minRadiusChunks, 144), Math.min(maxRadiusChunks, 416)},
+                {4, Math.max(minRadiusChunks, 288), maxRadiusChunks + 32}
         };
 
         List<FullDataSourceV2> batch = new ArrayList<>(GpuLodWorldGenerator.MAX_BATCH_TILES);
+        List<byte[]> batchMasks = new ArrayList<>(GpuLodWorldGenerator.MAX_BATCH_TILES);
 
         for (int[] ring : rings) {
             byte dataDetail = (byte) ring[0];
@@ -547,19 +686,27 @@ public final class ClientMultiplayerLodManager {
             int chunksPerSection = 4 << dataDetail; // 64 blocks = 4 chunks at detail 0
             int centerSecX = Math.floorDiv(centerCx, chunksPerSection);
             int centerSecZ = Math.floorDiv(centerCz, chunksPerSection);
-            int minSecR = Math.max(0, innerR / chunksPerSection);
+            int minSecR = Math.max(0, (innerR - chunksPerSection) / chunksPerSection);
             int maxSecR = (outerR + chunksPerSection - 1) / chunksPerSection;
-            long minR2 = (long) innerR * innerR;
+            int effInnerR = Math.max(0, innerR - (chunksPerSection >> 1));
+            long minR2 = innerR <= 0 ? 0L : (long) effInnerR * effInnerR;
             long maxR2 = (long) outerR * outerR;
+
+            // Single indexed SQLite range query for all existing sections in this ring's bounding box
+            Map<Long, Long> existingMap = provider.repo.getTimestampsForRange(
+                    sectionDetail,
+                    centerSecX - maxSecR, centerSecZ - maxSecR,
+                    centerSecX + maxSecR + 1, centerSecZ + maxSecR + 1
+            );
 
             for (int sr = minSecR; sr <= maxSecR; sr++) {
                 if (isSessionAborted(session, singleplayerLookahead)) {
-                    closeBatch(batch);
+                    closeBatch(batch, batchMasks);
                     return totalGenerated;
                 }
                 // In singleplayer lookahead, yield immediately if DH's main queue becomes busy
                 if (singleplayerLookahead && !session.generator.isIdle()) {
-                    closeBatch(batch);
+                    closeBatch(batch, batchMasks);
                     return totalGenerated;
                 }
 
@@ -569,7 +716,7 @@ public final class ClientMultiplayerLodManager {
                             continue;
                         }
                         if (isSessionAborted(session, singleplayerLookahead)) {
-                            closeBatch(batch);
+                            closeBatch(batch, batchMasks);
                             return totalGenerated;
                         }
 
@@ -585,30 +732,129 @@ public final class ClientMultiplayerLodManager {
                         }
 
                         long pos = DhSectionPos.encode(sectionDetail, secX, secZ);
-                        // NEVER overwrite existing LODs or visited player builds!
-                        if (provider.repo.existsWithKey(pos)) {
+                        Long existingTs = existingMap != null ? existingMap.get(pos) : null;
+                        byte[] mask = checkNeedsGeneration(provider, pos, existingTs, stepBuf, session);
+                        if (mask == SENTINEL_ALREADY_COMPLETE) {
                             continue;
                         }
 
                         batch.add(FullDataSourceV2.createEmpty(pos));
+                        batchMasks.add(mask == SENTINEL_GENERATE_FULL ? null : mask);
                         if (batch.size() >= GpuLodWorldGenerator.MAX_BATCH_TILES) {
-                            totalGenerated += flushStandaloneBatch(session, writePermits, batch, dataDetail, singleplayerLookahead);
+                            totalGenerated += flushStandaloneBatch(session, writePermits, batch, batchMasks, dataDetail, singleplayerLookahead);
                         }
                     }
                 }
             }
 
             if (!batch.isEmpty()) {
-                totalGenerated += flushStandaloneBatch(session, writePermits, batch, dataDetail, singleplayerLookahead);
+                totalGenerated += flushStandaloneBatch(session, writePermits, batch, batchMasks, dataDetail, singleplayerLookahead);
             }
         }
         return totalGenerated;
+    }
+
+    /**
+     * Checks whether section {@code pos} is missing or has any unpopulated ({@code < FEATURES}) hole columns.
+     * Returns {@link #SENTINEL_ALREADY_COMPLETE} if all 4096 columns are already filled, {@link #SENTINEL_GENERATE_FULL}
+     * if the entire section should be written, or a 4096-byte copy of existing column generation steps to preserve.
+     */
+    private static byte[] checkNeedsGeneration(
+            FullDataSourceProviderV2 provider,
+            long pos,
+            Long existingTimestamp,
+            ByteArrayList stepBuf,
+            WorkerSession session
+    ) {
+        if (existingTimestamp == null) {
+            return SENTINEL_GENERATE_FULL;
+        }
+        if (existingTimestamp.equals(session.verifiedCompleteTimestamps.get(pos))) {
+            return SENTINEL_ALREADY_COMPLETE;
+        }
+
+        stepBuf.clear();
+        provider.repo.getColumnGenerationStepForPos(pos, stepBuf);
+        if (!hasUnpopulatedColumns(stepBuf)) {
+            if (session.verifiedCompleteTimestamps.size() >= MAX_VERIFIED_TIMESTAMP_CACHE) {
+                session.verifiedCompleteTimestamps.clear();
+            }
+            session.verifiedCompleteTimestamps.put(pos, existingTimestamp);
+            return SENTINEL_ALREADY_COMPLETE;
+        }
+
+        // Section exists in SQLite but has holes (e.g., touches preexisting visited chunks):
+        // preserve every column that already has >= FEATURES (including real LIGHT chunks).
+        session.verifiedCompleteTimestamps.remove(pos);
+        if (stepBuf.size() < SECTION_COLUMN_COUNT) {
+            return SENTINEL_GENERATE_FULL;
+        }
+        byte featuresVal = EDhApiWorldGenerationStep.FEATURES.value;
+        boolean anyPopulated = false;
+        for (int i = 0; i < SECTION_COLUMN_COUNT; i++) {
+            if (stepBuf.getByte(i) >= featuresVal) {
+                anyPopulated = true;
+                break;
+            }
+        }
+        if (!anyPopulated) {
+            return SENTINEL_GENERATE_FULL;
+        }
+        byte[] mask = new byte[SECTION_COLUMN_COUNT];
+        stepBuf.getElements(0, mask, 0, SECTION_COLUMN_COUNT);
+        return mask;
+    }
+
+    /**
+     * Returns {@code true} if {@code columnSteps} is missing data or contains at least one column below
+     * {@link EDhApiWorldGenerationStep#FEATURES} (such as {@code EMPTY} or {@code DOWN_SAMPLED}).
+     */
+    public static boolean hasUnpopulatedColumns(ByteArrayList columnSteps) {
+        if (columnSteps == null || columnSteps.size() < SECTION_COLUMN_COUNT) {
+            return true;
+        }
+        byte featuresVal = EDhApiWorldGenerationStep.FEATURES.value;
+        for (int i = 0; i < SECTION_COLUMN_COUNT; i++) {
+            if (columnSteps.getByte(i) < featuresVal) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Masks out columns in {@code generated} that are already populated ({@code >= FEATURES}, including
+     * real visited {@code LIGHT} chunks) by setting their step to {@code EMPTY} and clearing their data.
+     * DH's {@code FullDataSourceV2.updateFromSameDetailLevel} ignores {@code EMPTY} incoming columns,
+     * ensuring preexisting chunks are untouched while every hole column is filled seamlessly.
+     */
+    public static void maskAlreadyPopulatedColumns(FullDataSourceV2 generated, byte[] existingSteps) {
+        if (generated == null || existingSteps == null) {
+            return;
+        }
+        int limit = Math.min(SECTION_COLUMN_COUNT, Math.min(existingSteps.length, generated.columnGenerationSteps.size()));
+        byte featuresVal = EDhApiWorldGenerationStep.FEATURES.value;
+        byte emptyVal = EDhApiWorldGenerationStep.EMPTY.value;
+        for (int i = 0; i < limit; i++) {
+            if (existingSteps[i] >= featuresVal) {
+                generated.columnGenerationSteps.set(i, emptyVal);
+                if (generated.dataPoints[i] != null) {
+                    generated.dataPoints[i].clear();
+                }
+            }
+        }
+    }
+
+    private static void drainWritePermits(Semaphore writePermits, int totalPermits) throws InterruptedException {
+        writePermits.acquire(totalPermits);
+        writePermits.release(totalPermits);
     }
 
     private int flushStandaloneBatch(
             WorkerSession session,
             Semaphore writePermits,
             List<FullDataSourceV2> batch,
+            List<byte[]> batchMasks,
             byte dataDetail,
             boolean singleplayerLookahead
     ) throws InterruptedException {
@@ -616,17 +862,22 @@ public final class ClientMultiplayerLodManager {
             return 0;
         }
         if (isSessionAborted(session, singleplayerLookahead)) {
-            closeBatch(batch);
+            closeBatch(batch, batchMasks);
             return 0;
         }
 
         session.generator.generateStandaloneBatch(batch, dataDetail);
 
         int count = batch.size();
-        for (FullDataSourceV2 ds : batch) {
+        for (int i = 0; i < count; i++) {
+            FullDataSourceV2 ds = batch.get(i);
+            byte[] existingMask = i < batchMasks.size() ? batchMasks.get(i) : null;
             if (isSessionAborted(session, singleplayerLookahead)) {
                 ds.close();
                 continue;
+            }
+            if (existingMask != null) {
+                maskAlreadyPopulatedColumns(ds, existingMask);
             }
             writePermits.acquire();
             try {
@@ -644,6 +895,7 @@ public final class ClientMultiplayerLodManager {
             }
         }
         batch.clear();
+        batchMasks.clear();
         session.generatedSections.addAndGet(count);
 
         // Gentle pacing for background lookahead so SQLite & client render thread stay buttery smooth
@@ -663,7 +915,7 @@ public final class ClientMultiplayerLodManager {
         return session.stopped;
     }
 
-    private static void closeBatch(List<FullDataSourceV2> batch) {
+    private static void closeBatch(List<FullDataSourceV2> batch, List<byte[]> batchMasks) {
         for (FullDataSourceV2 ds : batch) {
             try {
                 ds.close();
@@ -671,6 +923,7 @@ public final class ClientMultiplayerLodManager {
             }
         }
         batch.clear();
+        batchMasks.clear();
     }
 
     private synchronized void stopMultiplayerWorker() {
