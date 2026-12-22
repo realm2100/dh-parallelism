@@ -1,46 +1,48 @@
 # DH Parallelism
 
-A Minecraft **Fabric 26.4** mod that offloads **Distant Horizons** LOD terrain generation to the GPU via **Vulkan Compute Shaders**, accelerating generation from ~100–300 chunks/s on CPU to **20,600–48,800+ chunks/s** at full `1×1` block resolution (and over **3.44M chunks/s** equivalent at coarser LOD detail levels), with **bit-exact `Xoroshiro128++` deterministic GPU trees, icebergs, ice spikes & seabed/river disks**, **adaptive DH CPU-queue backpressure**, **low-priority GPU compute throttling**, **lazy/zoom-aware Detail-0 gating**, and an **auto-fading top-right HUD progress card**.
+A Minecraft **Fabric 26.4** mod that offloads **Distant Horizons** LOD terrain generation to the GPU via **Vulkan Compute Shaders**, accelerating generation from ~100–300 chunks/s on CPU to **19,650–48,300+ chunks/s** at full `1×1` block resolution (and up to **3.94M chunks/s** equivalent at coarser LOD detail levels), with **bit-exact `Xoroshiro128++` deterministic GPU trees, icebergs, ice spikes, seabed/river disks & foliage/kelp**, **exact vanilla Frozen Ocean `SurfaceExtensions` icebergs**, **adaptive DH CPU-queue backpressure**, **low-priority GPU compute throttling**, **lazy/zoom-aware Detail-0 gating**, and an **auto-fading top-right HUD progress card**.
 
 ---
 
 ## Speed Comparisons (vs. Base Distant Horizons)
 
-Benchmarked on **Minecraft 26.4 Overworld** using an **NVIDIA GeForce RTX 5070 Ti** (Vulkan 1.4, dedicated low-priority async compute queue) and **AMD Ryzen 7 9800X3D** (`VulkanLodGeneratorTest`), compared against base Distant Horizons' default CPU `FEATURES` world generator.
+Benchmarked on **Minecraft 26.4 Overworld** using an **NVIDIA GeForce RTX 5070 Ti** (Vulkan 1.4, dedicated low-priority async compute queue) and **AMD Ryzen 7 9800X3D** (`VulkanLodGeneratorTest`, unthrottled / `UNLIMITED` GPU + readback harness), compared against base Distant Horizons' default CPU `FEATURES` world generator.
+
+> **In-Game Pacing Note:** The tables below measure unthrottled (`UNLIMITED`) GPU compute + readback throughput. In normal gameplay, DH Parallelism defaults to the **`BALANCED`** throttle preset (`60%` GPU duty cycle + `dhCpuBackpressure = true`), which intentionally paces GPU dispatches to match what Distant Horizons' CPU meshing and SQLite threads can absorb without stuttering frame rates. Switch to `/dhp throttle unlimited` (or `fast`) when pre-generating.
 
 ### Mode-by-Mode Overview
 
-| Generator / Mode | Typical Sustained Speed (Detail 0) | Speedup vs. Base DH | Terrain & Biome Parity | Visual Parity (Trees / Ice / Features) | Best For |
+| Generator / Mode | Typical Peak Speed (Detail 0) | Speedup vs. Base DH | Terrain & Biome Parity | Visual Parity (Trees / Ice / Features) | Best For |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Base Distant Horizons (CPU `FEATURES`)** | ~100–300 chunks/s *(up to ~500 on high-core CPUs)* | `1×` (baseline) | 100% vanilla noise & biomes | 100% vanilla surface features *(no structures)* | Reference baseline |
 | **DH Parallelism — Parity Mode** (`parityMode = true`) | ~400–900 chunks/s *(CPU-bound by vanilla `StepFeatures`; coarse LODs still full GPU)* | **~2×–3×** (Detail 0), **100×+** (coarse LODs) | **100.00%** biomes, exact vanilla chunks | **~99–100%** *(exact vanilla trees, icebergs, snow, lakes; skips 69.1% invisible underground features)* | Exact tree & iceberg placement everywhere |
-| **DH Parallelism — Fast GPU Mode** (`parityMode = false`, default) | **20,669 chunks/s** (multi-threaded DH pipeline) / **48,845 chunks/s** (batched GPU) | **~70×–160×** sustained *(up to **400×** raw GPU)* | **100.00%** biomes, **0.06–0.13 block** mean height error | **~95–98%** *(deterministic vanilla `Xoroshiro128++` trees, icebergs, ice spikes & river/seabed disks, coarse wood trunks, surface foliage, snow/ice, sky lighting)* | Ultra-fast 256–512+ RD loading, low CPU load & multiplayer seed pre-gen |
+| **DH Parallelism — Fast GPU Mode** (`parityMode = false`, default) | **19,650–20,468 chunks/s** (multi-threaded DH pipeline) / **45,169–48,347 chunks/s** (batched GPU) | **~70×–150×** sustained *(up to **240×+** batched GPU)* | **100.00%** biomes, **0.06–0.13 block** mean height error | **~95–98%** *(deterministic vanilla `Xoroshiro128++` trees, giant mushrooms, icebergs, ice spikes & river/seabed disks, exact vanilla Frozen Ocean `SurfaceExtensions` icebergs, surface foliage/seagrass/kelp, snow/ice, sky lighting)* | Ultra-fast 256–512+ RD loading, low CPU load & multiplayer seed pre-gen |
 
-### Measured GPU Throughput by Detail Level (Overworld, Fast GPU Mode)
+### Measured GPU Throughput by Detail Level (Overworld, Fast GPU Mode, Unthrottled)
 
 #### Batched GPU Dispatch (`16 sections/dispatch`, `64×64` columns/section)
 | DH Detail Level | Block Grid | Chunks Generated | Wall Time (GPU Time) | Throughput | Equivalent Speedup vs. 200 ch/s CPU |
 | :--- | :--- | ---: | :--- | ---: | ---: |
-| **Detail 0** | `1×1` blocks/col | `4,096` | `83.9 ms` (`74.7 ms`) | **48,845 chunks/s** | **~244×** |
-| **Detail 1** | `2×2` blocks/col | `16,384` | `139.6 ms` (`138.4 ms`) | **117,383 chunks/s** | **~587×** |
-| **Detail 2** | `4×4` blocks/col | `65,536` | `215.8 ms` (`214.8 ms`) | **303,690 chunks/s** | **~1,518×** |
-| **Detail 3** | `8×8` blocks/col | `262,144` | `236.0 ms` (`234.6 ms`) | **1,110,918 chunks/s** | **~5,555×** |
-| **Detail 4** | `16×16` blocks/col | `1,048,576` | `304.7 ms` (`303.6 ms`) | **3,440,974 chunks/s** | **~17,205×** |
+| **Detail 0** | `1×1` blocks/col | `4,096` | `90.7 ms` (`80.1 ms`) | **45,169 chunks/s** *(up to ~48.3k)* | **~226×** |
+| **Detail 1** | `2×2` blocks/col | `16,384` | `139.2 ms` (`137.7 ms`) | **117,738 chunks/s** | **~589×** |
+| **Detail 2** | `4×4` blocks/col | `65,536` | `211.9 ms` (`210.6 ms`) | **309,241 chunks/s** | **~1,546×** |
+| **Detail 3** | `8×8` blocks/col | `262,144` | `204.6 ms` (`203.5 ms`) | **1,281,114 chunks/s** | **~6,406×** |
+| **Detail 4** | `16×16` blocks/col | `1,048,576` | `265.9 ms` (`264.5 ms`) | **3,943,881 chunks/s** | **~19,719×** |
 
 #### End-to-End Multi-Threaded Single-Section DH Pipeline (`8 threads`, `8 slots`, full GPU + host readback)
 | DH Detail Level | Sections / Chunks | Wall Time | Throughput |
 | :--- | :--- | :--- | ---: |
-| **Detail 0** (`1×1`) | `256` sections (`4,096` chunks) | `198.2 ms` | **20,669 chunks/s** |
-| **Detail 2** (`4×4`) | `256` sections (`65,536` chunks) | `570.2 ms` | **114,926 chunks/s** |
+| **Detail 0** (`1×1`) | `256` sections (`4,096` chunks) | `208.5 ms` | **19,650 chunks/s** *(up to ~20.5k)* |
+| **Detail 2** (`4×4`) | `256` sections (`65,536` chunks) | `581.4 ms` | **112,730 chunks/s** |
 
 #### Parity-Mode GPU Chunk-Step Acceleration (`36`-chunk `6×6` DH batch)
 | Vanilla Stage Offloaded to GPU | Batch Time | Raw GPU Throughput | Notes |
 | :--- | :--- | ---: | :--- |
-| **GPU `StepBiomes`** (full 3D quart grid) | `1.85 ms` | **~19,460 chunks/s** | vs. `9.31 ms` CPU for just 6 sparse chunks |
-| **GPU `StepTerrain`** (`STEP_Y=2`, exact `MaterialRule` + `isSteep`) | `3.60 ms` | **9,997 chunks/s** | Feeds straight into vanilla CPU `StepFeatures` |
+| **GPU `StepBiomes`** (full 3D quart grid) | `1.70 ms` | **~21,176 chunks/s** | vs. `13.26 ms` CPU for just 6 sparse chunks |
+| **GPU `StepTerrain`** (`STEP_Y=2`, exact `MaterialRule` + `isSteep`) | `1.23 ms` | **29,219 chunks/s** | Feeds straight into vanilla CPU `StepFeatures` |
 | **Underground Feature Filter** (LOD-only) | — | Skips **69.1%** of placed features | Skips `1,843 / 2,667` buried ores/dungeons/geodes/dripstone across 57 biomes; keeps all `824` surface features |
 
-> **First-Time Shader Compilation:** Compiling the live Overworld worldgen AST (with SSBO `CubicSpline` table & 4× packed permutation tables) to SPIR-V takes **~75 ms** (~405 KB SPIR-V) plus a fast one-time GPU driver pipeline compile, with live progress shown on the loading screen and HUD card. Subsequent loads hit the in-memory + SHA-256 SPIR-V and Vulkan pipeline caches in `config/dh-parallelism-cache/` and initialize in milliseconds.
+> **First-Time Shader Compilation:** Compiling the live Overworld worldgen AST (with SSBO `CubicSpline` table, deterministic `Xoroshiro128++` features, and 4× packed permutation tables) to SPIR-V takes **~77 ms** (~445 KB SPIR-V) plus a fast one-time GPU driver pipeline compile, with live progress shown on the loading screen and HUD card. Subsequent loads hit the in-memory + SHA-256 SPIR-V and Vulkan pipeline caches in `config/dh-parallelism-cache/` and initialize in milliseconds.
 
 ---
 
@@ -55,18 +57,18 @@ All quantitative parity checks below are automated in `VulkanLodGeneratorTest` a
 | **3D Biome Classification** (`Climate.RTree` / End) | 100% | **100.00%** | **100.00%** *(quart-snapped `4×4×4`)* | **`2,304 / 2,304` exact (`100.00%`)** |
 | **Terrain Shape — Near Spawn** `(0, 0)` | 100% | ~100% | **~99.9%** *(exact `4×8×4` trilinear cell grid)* | **`0.06` blocks** mean error, `max 1` block (`64/64` within 4) |
 | **Terrain Shape — Far Coords** `(100k, -250k)` | 100% | ~100% | **~99.9%** *(double-precision mod-256 phase wrap)* | **`0.13` blocks** mean error (`63/64` within 4) |
-| **Terrain Shape — Far Horizon LODs** (Detail 8 & 12) | Downsampled / coarse | Downsampled / coarse | **~99%** *(direct GPU evaluation)* | **`1.08` blocks** mean error (Detail 8), **`1.39` blocks** (Detail 12) |
+| **Terrain Shape — Far Horizon LODs** (Detail 8 & 12) | Downsampled / coarse | Downsampled / coarse | **~99%** *(direct GPU evaluation)* | **`1.08` blocks** mean error (Detail 8), **`1.38` blocks** (Detail 12) |
 | **Surface Materials (`MaterialRule`)** | 100% | 100% | **~99%** *(compiled live from world's `MaterialRule` tree)* | Grass, sand, snow, terracotta bands, deepslate, bedrock, Nether/End |
 | **Snow & Frozen Ocean Rules** | 100% | 100% | **~99%** *(exact `Biome` temperature noise + `FROZEN` modifier)* | `0` dry-biome snow leaks; open water + ice patches match vanilla |
 | **Lighting (Sky & Canopy Shade)** | 100% (`DhLightingEngine`) | 100% (`DhLightingEngine`) | **~95%** *(GPU sky light + canopy/underwater attenuation)* | `0` unlit exposed columns; soft shadow under canopies |
-| **Trees & Vegetation** | 100% vanilla placement | 100% vanilla placement | **Procedural GPU 3D** *(biome-matched incl. 2×2 Dark/Pale Oak, Giant Spruce/Jungle)* | Matches biome density, height, & canopy silhouette — not exact coordinates |
-| **Icebergs & Ice Spikes** | 100% vanilla placement | 100% vanilla placement | **Procedural GPU 3D** *(independently toggleable in Mod Menu)* | Matches Frozen Ocean crags & Ice Spikes feel — not exact coordinates |
+| **Trees, Mushrooms & Foliage** | 100% vanilla placement | 100% vanilla placement | **Deterministic GPU `Xoroshiro128++`** *(compiled from live biome `PlacedFeature`s)* | Matches biome density, trunk/canopy shapes (incl. 2×2 Dark/Pale Oak, Cherry, Giant Spruce/Jungle, Mushroom Island), surface foliage & seabed seagrass/kelp |
+| **Icebergs & Ice Spikes** | 100% vanilla placement | 100% vanilla placement | **Exact `SurfaceExtensions` + deterministic `IcebergFeature`** *(toggleable in config)* | Seed-exact broad Frozen Ocean icebergs + carved/smoothed pillars & Ice Spikes |
 | **Structures (Villages, Monuments, Outposts)** | Skipped *(unless `INTERNAL_SERVER`)* | Skipped *(same as base DH `FEATURES`)* | Skipped | Appear automatically once real chunks load |
 | **Cave Carvers & Underground Ores** | Carvers yes, buried ores yes | Underground buried features skipped in LODs | Surface/noise caves yes; `WorldCarver` tunnels skipped | Not visible from the surface at LOD distances |
 
 ### What You'll Notice in Practice
 - **Mountains, valleys, rivers, coastlines, and biome borders** match vanilla terrain closely even at hundreds of thousands of blocks from spawn (mean error `< 0.15` blocks, `100%` exact quart biomes).
-- **In Fast GPU Mode (~90–95% overall visual parity):** Individual tree trunks/canopies, Frozen Ocean icebergs, and Ice Spikes are generated deterministically on the GPU to match each biome's density and silhouette (including true 2×2 Dark Oak, Pale Oak, Old-Growth Spruce/Pine, and Giant Jungle trees), so their exact block positions shift when real chunks load. Villages, structures, surface lava/water ponds, and tiny flowers/grass are absent until visited.
+- **In Fast GPU Mode (~95–98% overall visual parity):** Trees, giant mushrooms, Frozen Ocean icebergs, Ice Spikes, riverbed disks, surface foliage (grass, ferns, flowers, bamboo, sugar cane), and underwater seagrass/kelp are generated deterministically on the GPU from Minecraft's live biome registries and `Xoroshiro128++` / `SurfaceExtensions` rules. Exact individual tree branch/foliage blocks can still shift slightly when real chunks load, and structures (villages, monuments, etc.) / surface ponds appear once visited.
 - **In Parity Mode (~99–100% visual parity):** Detail-0 LODs run real vanilla `StepFeatures` on top of GPU-computed biomes and terrain, matching base Distant Horizons' `FEATURES` generator on trees, icebergs, lakes, and snow while staying **~2×–3× faster** (and skipping `69.1%` of invisible underground features only inside temporary LOD chunks — never touching real saved chunks).
 - **Automatic Upgrade on Fly-Over (Singleplayer & Multiplayer):** Whenever you fly near or load real chunks, Distant Horizons stores them at `LIGHT` priority (`9`), which automatically replaces GPU-generated LODs (`FEATURES`, `8`) with 100% real chunk data.
 
