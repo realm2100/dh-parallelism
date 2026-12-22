@@ -3,6 +3,7 @@ package com.dhparallelism.client;
 import com.dhparallelism.DhParallelismMod;
 import com.dhparallelism.compiler.WorldShaderAssembler;
 import com.dhparallelism.config.DhParallelismConfig;
+import com.dhparallelism.generator.DhCpuBackpressure;
 import com.dhparallelism.generator.GpuLodWorldGenerator;
 import com.dhparallelism.generator.WorldGeneratorManager;
 import com.dhparallelism.vulkan.VulkanComputeContext;
@@ -13,10 +14,13 @@ import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.util.FormatUtil;
 import com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2;
 import com.seibel.distanthorizons.core.file.fullDatafile.V2.FullDataSourceProviderV2;
+import com.seibel.distanthorizons.core.level.AbstractDhLevel;
 import com.seibel.distanthorizons.core.level.DhClientLevel;
 import com.seibel.distanthorizons.core.level.IDhClientLevel;
 import com.seibel.distanthorizons.core.level.IDhLevel;
 import com.seibel.distanthorizons.core.pos.DhSectionPos;
+import com.seibel.distanthorizons.core.render.CameraZoom;
+import com.seibel.distanthorizons.core.render.DhApiRenderProxy;
 import com.seibel.distanthorizons.core.world.AbstractDhWorld;
 import it.unimi.dsi.fastutil.bytes.ByteArrayList;
 import net.minecraft.ChatFormatting;
@@ -41,6 +45,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -76,6 +81,7 @@ public final class ClientMultiplayerLodManager {
     private volatile Thread singleplayerLookaheadThread = null;
     private volatile boolean singleplayerLookaheadRunning = false;
     private final AtomicLong sessionEpoch = new AtomicLong(0);
+    private final AtomicBoolean clearLodDbInProgress = new AtomicBoolean(false);
 
     private static final class WorkerSession {
         final long epoch;
@@ -270,6 +276,140 @@ public final class ClientMultiplayerLodManager {
                 .withStyle(ChatFormatting.YELLOW));
     }
 
+    public void handleClearLodsCommand(Minecraft mc, boolean allDimensions) {
+        if (mc == null || mc.level == null) {
+            return;
+        }
+        if (!clearLodDbInProgress.compareAndSet(false, true)) {
+            sendChat(mc, Component.literal("[DH Parallelism] Already clearing Distant Horizons LOD database...")
+                    .withStyle(ChatFormatting.YELLOW));
+            return;
+        }
+
+        ClientLevel clientLevel = mc.level;
+        String currentDimId = clientLevel.dimension().identifier().toString();
+        String currentDimPath = clientLevel.dimension().identifier().getPath();
+        sendChat(mc, Component.literal(allDimensions
+                ? "[DH Parallelism] Clearing Distant Horizons LOD database for all loaded dimensions..."
+                : "[DH Parallelism] Clearing Distant Horizons LOD database for " + currentDimId + "...")
+                .withStyle(ChatFormatting.YELLOW));
+
+        Thread cleaner = new Thread(() -> {
+            try {
+                AbstractDhWorld dhWorld = SharedApi.getAbstractDhWorld();
+                if (dhWorld == null) {
+                    sendChat(mc, Component.literal("[DH Parallelism] Distant Horizons world is not loaded.")
+                            .withStyle(ChatFormatting.RED));
+                    return;
+                }
+
+                List<IDhLevel> targets = new ArrayList<>();
+                for (IDhLevel lvl : dhWorld.getAllLoadedLevels()) {
+                    if (lvl == null) {
+                        continue;
+                    }
+                    if (allDimensions) {
+                        targets.add(lvl);
+                    } else {
+                        Object wrapped = lvl.getLevelWrapper().getWrappedMcObject();
+                        String dhName = lvl.getLevelWrapper().getDimensionName();
+                        if (wrapped == clientLevel
+                                || currentDimId.equals(dhName)
+                                || (dhName != null && (dhName.endsWith(":" + currentDimPath) || dhName.equals(currentDimPath)))) {
+                            targets.add(lvl);
+                        }
+                    }
+                }
+
+                if (targets.isEmpty()) {
+                    sendChat(mc, Component.literal("[DH Parallelism] No matching Distant Horizons level found for " + currentDimId + ".")
+                            .withStyle(ChatFormatting.RED));
+                    return;
+                }
+
+                // 1. Cancel queued DH retrieval requests first so workers stop writing old data
+                for (IDhLevel lvl : targets) {
+                    FullDataSourceProviderV2 provider = lvl.getFullDataProvider();
+                    if (provider != null) {
+                        try {
+                            provider.clearRetrievalQueue();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                try {
+                    Thread.sleep(150);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+
+                // 2. Delete all stored LOD sections & chunk hashes from DH's SQLite DB
+                long totalBytesCleared = 0L;
+                int clearedLevels = 0;
+                for (IDhLevel lvl : targets) {
+                    FullDataSourceProviderV2 provider = lvl.getFullDataProvider();
+                    if (provider != null && provider.repo != null) {
+                        try {
+                            totalBytesCleared += Math.max(0L, provider.repo.getTotalDataSizeInBytes());
+                        } catch (Throwable ignored) {
+                        }
+                        provider.repo.deleteAll();
+                        clearedLevels++;
+                    }
+                    if (lvl instanceof AbstractDhLevel absLvl && absLvl.chunkHashRepo != null) {
+                        try {
+                            absLvl.chunkHashRepo.deleteAll();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+
+                // 3. Clear DH render caches & reset telemetry so fresh GPU LODs regenerate immediately
+                boolean clearedAnyClientCache = false;
+                for (IDhLevel lvl : targets) {
+                    if (lvl instanceof IDhClientLevel cl) {
+                        try {
+                            cl.clearRenderCache(true);
+                            clearedAnyClientCache = true;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                if (!clearedAnyClientCache) {
+                    try {
+                        DhApiRenderProxy.INSTANCE.clearRenderDataCache();
+                    } catch (Throwable ignored) {
+                    }
+                }
+
+                WorldGeneratorManager manager = DhParallelismMod.getManager();
+                if (manager != null) {
+                    manager.getMetrics().reset();
+                }
+                DhParallelismLoadingHud.reset();
+
+                double clearedMb = totalBytesCleared / (1024.0 * 1024.0);
+                String scope = allDimensions ? (clearedLevels + " loaded dimension(s)") : currentDimId;
+                DhParallelismMod.LOGGER.info(
+                        "Cleared Distant Horizons LOD database for {} ({} MB removed)",
+                        scope, String.format(Locale.ROOT, "%.1f", clearedMb));
+                sendChat(mc, Component.literal(String.format(
+                        Locale.ROOT,
+                        "[DH Parallelism] Cleared Distant Horizons LOD database for %s (%.1f MB) — regenerating fresh LODs!",
+                        scope, clearedMb
+                )).withStyle(ChatFormatting.GREEN));
+            } catch (Throwable t) {
+                DhParallelismMod.LOGGER.error("Failed to clear Distant Horizons LOD database", t);
+                sendChat(mc, Component.literal("[DH Parallelism] Failed to clear LOD DB: " + t.getMessage())
+                        .withStyle(ChatFormatting.RED));
+            } finally {
+                clearLodDbInProgress.set(false);
+            }
+        }, "DH-Parallelism-ClearLodDb");
+        cleaner.setDaemon(true);
+        cleaner.start();
+    }
+
     public void handleSeedStatusCommand(Minecraft mc) {
         WorkerSession s = activeMultiplayerSession;
         if (s != null && !s.stopped) {
@@ -395,6 +535,7 @@ public final class ClientMultiplayerLodManager {
                 return;
             }
             GpuLodWorldGenerator generator = null;
+            WorldGeneratorManager.beginCompileStatus(dimId);
             try {
                 WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
                         worldgen.settings(),
@@ -407,6 +548,7 @@ public final class ClientMultiplayerLodManager {
                 IDhApiLevelWrapper levelWrapper = dhLevel.getLevelWrapper();
                 generator = new GpuLodWorldGenerator(
                         "client:" + dimId, levelWrapper, compiled, vk, config, manager.getMetrics());
+                WorldGeneratorManager.endCompileStatus();
 
                 WorkerSession session = new WorkerSession(epoch, serverKey, dimId, seed, dhLevel, generator);
                 synchronized (ClientMultiplayerLodManager.this) {
@@ -432,6 +574,7 @@ public final class ClientMultiplayerLodManager {
 
                 runMultiplayerGenerationLoop(mc, session, config);
             } catch (Throwable t) {
+                WorldGeneratorManager.endCompileStatus();
                 if (epoch == sessionEpoch.get()) {
                     multiplayerWorkerStarting = false;
                 }
@@ -449,6 +592,7 @@ public final class ClientMultiplayerLodManager {
             }
         }, "DH-Parallelism-MultiplayerGPU-" + dimId.replace(':', '_'));
         launcher.setDaemon(true);
+        launcher.setPriority(Thread.MIN_PRIORITY);
         launcher.start();
     }
 
@@ -477,6 +621,19 @@ public final class ClientMultiplayerLodManager {
                 int effectiveBuf = computeEffectiveLookahead(dhRd, config);
                 int targetRadiusChunks = Math.max(16, dhRd + effectiveBuf);
 
+                // Pass 0 (on-demand zoom refinement): if the player is zoomed in with spyglass / zoom mod,
+                // prioritize Detail-0 generation strictly inside the camera zoom cone!
+                int zoomGenerated = 0;
+                CameraZoom zoom = CameraZoom.INSTANCE;
+                if (zoom != null && zoom.magnification > 1.0
+                        && !config.forceDetail0Everywhere && config.lazyDetail0RadiusChunks >= 0) {
+                    zoomGenerated = generateZoomConeDetail0(
+                            session, provider, writePermits, stepBuf,
+                            player.getBlockX(), player.getBlockZ(),
+                            Math.min(targetRadiusChunks, 128), zoom
+                    );
+                }
+
                 // Pass 1: Bottom-up repair of ALL preexisting partially-filled sections (detail 0 -> 4)
                 // touching previously visited chunks so no empty holes remain alongside real chunk data,
                 // and no partially-empty finer child ever propagates holes upward over coarser parents.
@@ -488,18 +645,18 @@ public final class ClientMultiplayerLodManager {
                 // Pass 2: Spiral outward from radius 0 (NOT client renderDistance, which may exceed server
                 // view-distance and leave a moat!). Any already-visited real LIGHT chunks are preserved
                 // column-by-column while empty/unvisited columns in the same section are cleanly filled.
-                int generatedThisPass = repairedExisting + generateSpiralRings(
+                int generatedThisPass = zoomGenerated + repairedExisting + generateSpiralRings(
                         session, provider, writePermits, stepBuf,
                         playerChunkX, playerChunkZ,
                         0, targetRadiusChunks,
-                        config.forceDetail0Everywhere, false
+                        config.forceDetail0Everywhere, config.lazyDetail0RadiusChunks, false
                 );
 
                 // Ensure all async SQLite merges from this pass finish committing before the next scan
                 if (generatedThisPass > 0) {
                     drainWritePermits(writePermits, MAX_IN_FLIGHT_SQLITE_WRITES);
                 } else {
-                    Thread.sleep(400);
+                    Thread.sleep(zoom != null && zoom.magnification > 1.0 ? 100 : 350);
                 }
             }
         } catch (InterruptedException ignored) {
@@ -535,7 +692,8 @@ public final class ClientMultiplayerLodManager {
 
                     GpuLodWorldGenerator gen = manager.getGeneratorFor(dimId);
                     IDhClientLevel dhLevel = findMatchingDhClientLevel(mc.level);
-                    if (gen == null || !gen.isGpuActive() || !gen.isIdle() || dhLevel == null) {
+                    if (gen == null || !gen.isGpuActive() || !gen.isIdle() || dhLevel == null
+                            || (config.dhCpuBackpressure && !DhCpuBackpressure.isIdleForLookahead())) {
                         Thread.sleep(600);
                         continue;
                     }
@@ -558,7 +716,7 @@ public final class ClientMultiplayerLodManager {
                             wrapper, provider, writePermits, stepBuf,
                             playerCx, playerCz,
                             dhRd, dhRd + effectiveBuf,
-                            config.forceDetail0Everywhere, true
+                            config.forceDetail0Everywhere, config.lazyDetail0RadiusChunks, true
                     );
                     if (generated > 0) {
                         drainWritePermits(writePermits, spPermits);
@@ -573,6 +731,7 @@ public final class ClientMultiplayerLodManager {
             }
         }, "DH-Parallelism-Lookahead-" + dimId.replace(':', '_'));
         t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
         singleplayerLookaheadThread = t;
         t.start();
     }
@@ -657,7 +816,8 @@ public final class ClientMultiplayerLodManager {
 
                 batch.add(FullDataSourceV2.createEmpty(pos));
                 batchMasks.add(mask == SENTINEL_GENERATE_FULL ? null : mask);
-                if (batch.size() >= GpuLodWorldGenerator.MAX_BATCH_TILES) {
+                int batchLimit = getEffectiveStandaloneBatchLimit();
+                if (batch.size() >= batchLimit) {
                     int flushed = flushStandaloneBatch(session, writePermits, batch, batchMasks, dataDetail, singleplayerLookahead);
                     repairedThisDetail += flushed;
                     totalRepaired += flushed;
@@ -680,6 +840,94 @@ public final class ClientMultiplayerLodManager {
     }
 
     /**
+     * Generates missing Detail-0 (1x1 block) sections strictly inside the active camera zoom cone
+     * so multiplayer seed-gen immediately refines distant terrain when the player zooms in.
+     */
+    private int generateZoomConeDetail0(
+            WorkerSession session,
+            FullDataSourceProviderV2 provider,
+            Semaphore writePermits,
+            ByteArrayList stepBuf,
+            int playerBlockX,
+            int playerBlockZ,
+            int maxRadiusChunks,
+            CameraZoom zoom
+    ) throws InterruptedException {
+        if (maxRadiusChunks <= 0) {
+            return 0;
+        }
+        byte dataDetail = 0;
+        byte sectionDetail = (byte) (DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL + dataDetail);
+        int chunksPerSection = 4; // 64 blocks
+        int centerSecX = Math.floorDiv(playerBlockX >> 4, chunksPerSection);
+        int centerSecZ = Math.floorDiv(playerBlockZ >> 4, chunksPerSection);
+        int maxSecR = (maxRadiusChunks + chunksPerSection - 1) / chunksPerSection;
+        long maxDistBlocks2 = (long) (maxRadiusChunks * 16) * (maxRadiusChunks * 16);
+        double sectionRadiusBlocks = 46.0;
+
+        Map<Long, Long> existingMap = provider.repo.getTimestampsForRange(
+                sectionDetail,
+                centerSecX - maxSecR, centerSecZ - maxSecR,
+                centerSecX + maxSecR + 1, centerSecZ + maxSecR + 1
+        );
+
+        List<long[]> candidates = new ArrayList<>();
+        for (int dx = -maxSecR; dx <= maxSecR; dx++) {
+            for (int dz = -maxSecR; dz <= maxSecR; dz++) {
+                int secX = centerSecX + dx;
+                int secZ = centerSecZ + dz;
+                int secCenterBx = (secX << 6) + 32;
+                int secCenterBz = (secZ << 6) + 32;
+                long dbx = (long) secCenterBx - playerBlockX;
+                long dbz = (long) secCenterBz - playerBlockZ;
+                long dist2 = dbx * dbx + dbz * dbz;
+                if (dist2 > maxDistBlocks2) {
+                    continue;
+                }
+                if (!zoom.coneIntersectsCircle(playerBlockX, playerBlockZ, secCenterBx, secCenterBz, sectionRadiusBlocks)) {
+                    continue;
+                }
+                long pos = DhSectionPos.encode(sectionDetail, secX, secZ);
+                Long existingTs = existingMap != null ? existingMap.get(pos) : null;
+                if (existingTs != null && existingTs.equals(session.verifiedCompleteTimestamps.get(pos))) {
+                    continue;
+                }
+                candidates.add(new long[]{pos, dist2, existingTs != null ? existingTs : -1L});
+            }
+        }
+        if (candidates.isEmpty()) {
+            return 0;
+        }
+        candidates.sort(Comparator.comparingLong(a -> a[1]));
+
+        int totalGenerated = 0;
+        List<FullDataSourceV2> batch = new ArrayList<>(GpuLodWorldGenerator.MAX_BATCH_TILES);
+        List<byte[]> batchMasks = new ArrayList<>(GpuLodWorldGenerator.MAX_BATCH_TILES);
+        for (long[] c : candidates) {
+            if (isSessionAborted(session, false) || zoom.magnification <= 1.0) {
+                closeBatch(batch, batchMasks);
+                return totalGenerated;
+            }
+            long pos = c[0];
+            Long ts = c[2] >= 0L ? c[2] : null;
+            byte[] mask = checkNeedsGeneration(provider, pos, ts, stepBuf, session);
+            if (mask == SENTINEL_ALREADY_COMPLETE) {
+                continue;
+            }
+            batch.add(FullDataSourceV2.createEmpty(pos));
+            batchMasks.add(mask == SENTINEL_GENERATE_FULL ? null : mask);
+            int batchLimit = getEffectiveStandaloneBatchLimit();
+            if (batch.size() >= batchLimit) {
+                totalGenerated += flushStandaloneBatch(session, writePermits, batch, batchMasks, dataDetail, false);
+            }
+        }
+        if (!batch.isEmpty()) {
+            totalGenerated += flushStandaloneBatch(session, writePermits, batch, batchMasks, dataDetail, false);
+        }
+        return totalGenerated;
+    }
+
+    /**
      * Generates missing LOD sections (and fills any holes in partially-filled sections) spiralling
      * outward from {@code (centerCx, centerCz)} between {@code minRadiusChunks} and {@code maxRadiusChunks},
      * choosing distance-appropriate detail levels (or detail 0 everywhere when {@code forceDetail0} is true).
@@ -695,21 +943,34 @@ public final class ClientMultiplayerLodManager {
             int minRadiusChunks,
             int maxRadiusChunks,
             boolean forceDetail0,
+            int lazyDetail0RadiusChunks,
             boolean singleplayerLookahead
     ) throws InterruptedException {
         int totalGenerated = 0;
 
         // Ring definitions: {dataDetail, innerChunkRadius, outerChunkRadius}
-        // Generous overlaps (>= 2x chunksPerSection) guarantee no section corner falls into a ring crack.
-        int[][] rings = forceDetail0
-                ? new int[][]{{0, minRadiusChunks, maxRadiusChunks}}
-                : new int[][]{
-                {0, minRadiusChunks, Math.min(maxRadiusChunks, 40)},
-                {1, Math.max(minRadiusChunks, 24), Math.min(maxRadiusChunks, 104)},
-                {2, Math.max(minRadiusChunks, 72), Math.min(maxRadiusChunks, 208)},
-                {3, Math.max(minRadiusChunks, 144), Math.min(maxRadiusChunks, 416)},
-                {4, Math.max(minRadiusChunks, 288), maxRadiusChunks}
-        };
+        // Respects lazyDetail0RadiusChunks so distant Detail-0 generation is skipped until close or zoomed in.
+        int[][] rings;
+        if (forceDetail0) {
+            rings = new int[][]{{0, minRadiusChunks, maxRadiusChunks}};
+        } else if (lazyDetail0RadiusChunks == 0) {
+            rings = new int[][]{
+                    {1, minRadiusChunks, Math.min(maxRadiusChunks, 104)},
+                    {2, Math.max(minRadiusChunks, 72), Math.min(maxRadiusChunks, 208)},
+                    {3, Math.max(minRadiusChunks, 144), Math.min(maxRadiusChunks, 416)},
+                    {4, Math.max(minRadiusChunks, 288), maxRadiusChunks}
+            };
+        } else {
+            int d0Outer = lazyDetail0RadiusChunks > 0 ? lazyDetail0RadiusChunks : 40;
+            int d1Inner = Math.max(0, d0Outer - 8);
+            rings = new int[][]{
+                    {0, minRadiusChunks, Math.min(maxRadiusChunks, d0Outer)},
+                    {1, Math.max(minRadiusChunks, d1Inner), Math.min(maxRadiusChunks, Math.max(104, d0Outer + 48))},
+                    {2, Math.max(minRadiusChunks, 72), Math.min(maxRadiusChunks, 208)},
+                    {3, Math.max(minRadiusChunks, 144), Math.min(maxRadiusChunks, 416)},
+                    {4, Math.max(minRadiusChunks, 288), maxRadiusChunks}
+            };
+        }
 
         List<FullDataSourceV2> batch = new ArrayList<>(GpuLodWorldGenerator.MAX_BATCH_TILES);
         List<byte[]> batchMasks = new ArrayList<>(GpuLodWorldGenerator.MAX_BATCH_TILES);
@@ -749,6 +1010,16 @@ public final class ClientMultiplayerLodManager {
                     closeBatch(batch, batchMasks);
                     return totalGenerated;
                 }
+                // In multiplayer seed-gen, yield outer rings immediately when the player zooms in so Pass 0 refines the zoom cone
+                if (!singleplayerLookahead && dataDetail > 0 && !forceDetail0 && lazyDetail0RadiusChunks >= 0) {
+                    CameraZoom z = CameraZoom.INSTANCE;
+                    if (z != null && z.magnification > 1.0) {
+                        if (!batch.isEmpty()) {
+                            totalGenerated += flushStandaloneBatch(session, writePermits, batch, batchMasks, dataDetail, false);
+                        }
+                        return totalGenerated;
+                    }
+                }
 
                 for (int dx = -sr; dx <= sr; dx++) {
                     for (int dz = -sr; dz <= sr; dz++) {
@@ -780,7 +1051,8 @@ public final class ClientMultiplayerLodManager {
 
                         batch.add(FullDataSourceV2.createEmpty(pos));
                         batchMasks.add(mask == SENTINEL_GENERATE_FULL ? null : mask);
-                        if (batch.size() >= GpuLodWorldGenerator.MAX_BATCH_TILES) {
+                        int batchLimit = getEffectiveStandaloneBatchLimit();
+                        if (batch.size() >= batchLimit) {
                             totalGenerated += flushStandaloneBatch(session, writePermits, batch, batchMasks, dataDetail, singleplayerLookahead);
                         }
                     }
@@ -938,11 +1210,31 @@ public final class ClientMultiplayerLodManager {
         batchMasks.clear();
         session.generatedSections.addAndGet(count);
 
-        // Gentle pacing for background lookahead so SQLite & client render thread stay buttery smooth
+        // Gentle pacing + DH CPU-queue backpressure so SQLite, DH meshing, and client frames stay cool
+        WorldGeneratorManager mgr = DhParallelismMod.getManager();
+        DhParallelismConfig cfg = mgr != null ? mgr.getConfig() : null;
         if (singleplayerLookahead) {
-            Thread.sleep(25);
+            long pauseMs = Math.max(25L, DhCpuBackpressure.getAdaptivePauseMs(cfg));
+            Thread.sleep(pauseMs);
+        } else {
+            long extraCooldownMs = cfg != null ? cfg.getThrottleMinCooldownMs() : 2L;
+            if (session.generatedSections.get() <= 40 && extraCooldownMs > 0L) {
+                extraCooldownMs += 10L;
+            }
+            long totalSleepMs = Math.max(extraCooldownMs, DhCpuBackpressure.getAdaptivePauseMs(cfg));
+            if (totalSleepMs > 0L) {
+                Thread.sleep(totalSleepMs);
+            }
         }
         return count;
+    }
+
+    private static int getEffectiveStandaloneBatchLimit() {
+        WorldGeneratorManager mgr = DhParallelismMod.getManager();
+        if (mgr == null) {
+            return 4;
+        }
+        return Math.max(1, Math.min(GpuLodWorldGenerator.MAX_BATCH_TILES, mgr.getConfig().getThrottleMaxBatchTiles()));
     }
 
     private boolean isSessionAborted(WorkerSession session, boolean singleplayerLookahead) {
@@ -1039,6 +1331,11 @@ public final class ClientMultiplayerLodManager {
         return "multiplayer";
     }
 
+    public GpuLodWorldGenerator getActiveMultiplayerGenerator() {
+        WorkerSession mpSession = activeMultiplayerSession;
+        return (mpSession != null && !mpSession.stopped) ? mpSession.generator : null;
+    }
+
     private void updateDecoupledProgressHud(
             Minecraft mc,
             String dimId,
@@ -1047,7 +1344,7 @@ public final class ClientMultiplayerLodManager {
             DhParallelismConfig config
     ) {
         String mode = config.progressDisplayMode;
-        if (mode == null || mode.equals("OFF") || !config.enabled || mc.player == null) {
+        if (mode == null || mode.equals("OFF") || mode.equals("HUD") || !config.enabled || mc.player == null) {
             return;
         }
 
@@ -1067,28 +1364,28 @@ public final class ClientMultiplayerLodManager {
         }
 
         var metrics = activeGen.getMetrics();
-        boolean recentlyActive = metrics.isActivelyGenerating(2_500L);
-        long dhEstRem = isMp ? 0L : activeGen.getLastDhEstimatedRemaining();
-        long dhQueued = isMp ? 0L : activeGen.getLastDhQueuedChunks();
-        if (!recentlyActive && (dhEstRem + dhQueued) <= 0L) {
+        long done = metrics.getTotalChunksEquivalent();
+        GpuLodWorldGenerator.DhQueueSnapshot snap = isMp
+                ? GpuLodWorldGenerator.DhQueueSnapshot.EMPTY
+                : activeGen.getLastDhQueueSnapshot();
+        long liveRem = snap.liveRemaining(done);
+        boolean recentlyActive = metrics.isActivelyGenerating(liveRem > 0L ? 2_500L : 900L);
+        if (!recentlyActive && liveRem <= 0L) {
             return;
         }
 
         double cps = metrics.getRecentChunksPerSecond();
-        long done = metrics.getTotalChunksEquivalent();
+        long total = snap.targetTotal(done);
         String gpuTag = isMp ? ("GPU: " + activeGen.getShortGpuName() + " | MP") : ("GPU: " + activeGen.getShortGpuName());
 
         StringBuilder body = new StringBuilder();
-        if (dhEstRem > 0L && cps > 0.0 && (dhEstRem + dhQueued) >= cps) {
-            long totalRem = dhEstRem + dhQueued;
-            long etaSec = Math.max(1L, (long) Math.ceil(totalRem / cps));
-            body.append(String.format(Locale.ROOT, "%,d left · ETA %s · %,.0f ch/s",
-                    totalRem, FormatUtil.formatEta(java.time.Duration.ofSeconds(etaSec)), cps));
-        } else {
-            body.append(String.format(Locale.ROOT, "Generating · %,d done", done));
-            if (cps > 0.0) {
-                body.append(String.format(Locale.ROOT, " · %,.0f ch/s", cps));
-            }
+        body.append(String.format(Locale.ROOT, "%,d / %,d", done, total));
+        if (liveRem > 0L && cps > 0.0 && liveRem >= cps * 1.5) {
+            long etaSec = Math.max(1L, (long) Math.ceil(liveRem / cps));
+            body.append(String.format(Locale.ROOT, " · ETA %s", FormatUtil.formatEta(java.time.Duration.ofSeconds(etaSec))));
+        }
+        if (cps > 0.0) {
+            body.append(String.format(Locale.ROOT, " · %,.0f ch/s", cps));
         }
 
         if (mode.equals("ACTIONBAR")) {

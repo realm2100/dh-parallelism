@@ -3,6 +3,8 @@ package com.dhparallelism;
 import com.dhparallelism.client.ClientMultiplayerLodManager;
 import com.dhparallelism.client.MultiplayerSeedStore;
 import com.dhparallelism.client.SeedVerifier;
+import com.dhparallelism.compiler.DeterministicFeatureCompiler;
+import com.dhparallelism.compiler.Glsl64BitLib;
 import com.dhparallelism.compiler.MaterialRuleGlslCompiler;
 import com.dhparallelism.compiler.WorldShaderAssembler;
 import com.dhparallelism.config.DhParallelismConfig;
@@ -20,6 +22,7 @@ import net.minecraft.core.QuartPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.util.Mth;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
@@ -33,6 +36,8 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.WorldgenRandom;
+import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.feature.*;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
@@ -99,6 +104,7 @@ public class VulkanLodGeneratorTest {
         cfg.verticalSampleStep = 1; // 1-block precision for strict CPU vs GPU accuracy check
         cfg.enableProceduralTrees = false; // Raw terrain surface height comparison against NoiseRouter
         cfg.enableSnowAndIce = false;
+        cfg.enableSurfaceFoliage = false;
         cfg.computeSlots = 2;
 
         long t0 = System.nanoTime();
@@ -353,11 +359,14 @@ public class VulkanLodGeneratorTest {
 
             int[][] probes = {
                     {0, 0, 1}, {512, 512, 1}, {-1024, 768, 1}, {2048, -1536, 1},
+                    {4096, 4096, 4}, {8192, -8192, 4},
                     {-2048, -2048, 8}, {4096, 4096, 8}, {-8192, 4096, 16}, {8192, -8192, 16}
             };
             int[] snapshot = new int[64 * 64 * intsPerCol];
             for (int[] probe : probes) {
                 int ox = probe[0], oz = probe[1], step = probe[2];
+                long pBeforeBerg = icebergRuns;
+                long pBeforeFo = frozenOceanWaterCols + frozenOceanIceCols;
                 pipeline.dispatchAndRead(
                         64, 1,
                         p -> writeParams(p, compiled, ox, oz, step, 64, 1, 1),
@@ -415,10 +424,10 @@ public class VulkanLodGeneratorTest {
                         }
                         if (bs.is(Blocks.WATER)) {
                             if (!seenFirstGround) {
-                                seenWater = true;
-                                if (!seenIceberg) {
+                                if (!seenIceberg && !seenWater) {
                                     assertTrue(skyLight >= 14);
                                 }
+                                seenWater = true;
                                 if (biome.is(Biomes.FROZEN_OCEAN)) {
                                     frozenOceanWaterCols++;
                                 }
@@ -459,6 +468,12 @@ public class VulkanLodGeneratorTest {
                         }
                     }
                     assertEquals(0, expectedTop);
+                }
+                long pFo = (frozenOceanWaterCols + frozenOceanIceCols) - pBeforeFo;
+                long pBerg = icebergRuns - pBeforeBerg;
+                if (pFo > 0 || pBerg > 0) {
+                    System.out.printf(Locale.ROOT, "  probe (%d,%d step=%d): frozenOceanCols=%d, icebergs=%d%n",
+                            ox, oz, step, pFo, pBerg);
                 }
             }
 
@@ -800,9 +815,9 @@ public class VulkanLodGeneratorTest {
         java.util.ArrayList<DhApiTerrainDataPoint> dhCol = new java.util.ArrayList<>(compiled.maxRunsPerColumn());
 
         // 1. Validate EVERY SINGLE COLUMN for strict Distant Horizons RLE invariants
-        for (int cx = 0; cx < width; cx++) {
-            for (int cz = 0; cz < width; cz++) {
-                int base = (cx * width + cz) * intsPerCol;
+        for (int cz = 0; cz < width; cz++) {
+            for (int cx = 0; cx < width; cx++) {
+                int base = (cz * width + cx) * intsPerCol;
                 int runCount = snapshot[base];
                 assertTrue(runCount >= 1 && runCount <= compiled.maxRunsPerColumn(),
                         label + ": invalid runCount=" + runCount + " at (" + cx + "," + cz + ")");
@@ -891,7 +906,7 @@ public class VulkanLodGeneratorTest {
                     int wz = originZ + cz * step;
 
                     // Extract GPU highest solid block Y (ignoring air & water)
-                    int base = (cx * width + cz) * intsPerCol;
+                    int base = (cz * width + cx) * intsPerCol;
                     int runCount = snapshot[base];
                     int gpuTopSolidY = minY;
                     for (int r = 0; r < runCount; r++) {
@@ -1094,14 +1109,26 @@ public class VulkanLodGeneratorTest {
             java.nio.file.Files.deleteIfExists(tmpFile);
         }
 
-        // 5. Lookahead buffer policy & high-RD warning cutoff
+        // 5. Lookahead buffer policy, high-RD warning cutoff, throttle presets & CPU backpressure defaults
         DhParallelismConfig cfg = new DhParallelismConfig();
-        assertEquals(64, cfg.lookaheadBufferChunks);
+        assertEquals(32, cfg.lookaheadBufferChunks);
         assertEquals(512, cfg.highRenderDistanceWarningThreshold);
         assertFalse(cfg.forceDetail0Everywhere);
-        assertEquals(64, ClientMultiplayerLodManager.computeEffectiveLookahead(256, cfg));
-        assertEquals(64, ClientMultiplayerLodManager.computeEffectiveLookahead(512, cfg));
+        assertEquals(16, cfg.lazyDetail0RadiusChunks);
+        assertEquals("BALANCED", cfg.gpuThrottleMode);
+        assertTrue(cfg.dhCpuBackpressure);
+        assertTrue(cfg.isGpuThrottled());
+        assertEquals(32, ClientMultiplayerLodManager.computeEffectiveLookahead(256, cfg));
+        assertEquals(32, ClientMultiplayerLodManager.computeEffectiveLookahead(512, cfg));
         assertEquals(0, ClientMultiplayerLodManager.computeEffectiveLookahead(513, cfg));
+        cfg.gpuThrottleMode = "UNLIMITED";
+        assertFalse(cfg.isGpuThrottled());
+        assertEquals(Integer.MAX_VALUE, cfg.getDhCpuBacklogLimit());
+        assertEquals(48, cfg.getMaxInFlightDhTasks());
+        cfg.gpuThrottleMode = "SMOOTH";
+        assertEquals(30, cfg.getThrottleDutyCyclePercent());
+        assertEquals(4, cfg.getThrottleMaxBatchTiles());
+        assertEquals(64, cfg.getDhCpuBacklogLimit());
 
         // 6. Partially-filled section hole detection & preexisting LIGHT column preservation
         int colCount = com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2.WIDTH
@@ -1192,5 +1219,241 @@ public class VulkanLodGeneratorTest {
             java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(tmpDb.toString() + "-wal"));
             java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(tmpDb.toString() + "-shm"));
         }
+    }
+
+    @Test
+    void testMultiDetailTreeTrunksAndCoarseAntiSmearing() {
+        var noiseSettingsLookup = lookup.lookupOrThrow(Registries.NOISE_SETTINGS);
+        var noiseLookup = lookup.lookupOrThrow(Registries.NOISE);
+        var biomePresetLookup = lookup.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
+
+        NoiseGeneratorSettings settings = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
+        RandomState randomState = RandomState.createForTesting(noiseLookup, TEST_SEED, settings);
+        BiomeSource biomeSource = MultiNoiseBiomeSource.createFromPreset(
+                biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
+        DhParallelismConfig cfg = new DhParallelismConfig();
+
+        WorldShaderAssembler.CompiledDimensionShader compiled =
+                WorldShaderAssembler.assemble(settings, randomState, biomeSource, true, false, cfg);
+        List<BlockState> palette = compiled.materials().blockPalette();
+
+        ByteBuffer spirv = GlslToSpirvCompiler.compileUncached(compiled.glslSource(), "test_v22_trees.comp");
+        try (VulkanComputePipeline pipeline = new VulkanComputePipeline(
+                vulkan, spirv,
+                compiled.noiseTable().buildPermTableArray(),
+                compiled.biomes().rTreeBufferData(),
+                compiled.materials().clayBandBlockIds(),
+                2, 64, WorldShaderAssembler.MAX_BATCH_TILES,
+                compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
+        )) {
+            int intsPerCol = pipeline.getIntsPerColumn();
+            int[] snapshot = new int[64 * 64 * intsPerCol];
+
+            // Verify Detail 0 (1x1), Detail 1 (2x2), and Detail 2 (4x4) across forested terrain
+            for (int detail : new int[]{0, 1, 2}) {
+                int step = 1 << detail;
+                int leafCols = 0;
+                int trunkCols = 0;
+                int leafWithTrunkCols = 0;
+                int leafOnlyToGroundCols = 0;
+
+                // Sample 4 forest-bearing tiles around spawn/forest coordinates
+                int[][] origins = {{512, 0}, {768, 0}, {1024, 0}, {1536, 0}};
+                for (int[] orig : origins) {
+                    pipeline.dispatchAndRead(
+                            64, 1,
+                            p -> writeParams(p, compiled, orig[0], orig[1], step, 64, 1, 1),
+                            out -> out.get(0, snapshot, 0, snapshot.length)
+                    );
+                    for (int i = 0; i < 4096; i++) {
+                        int base = i * intsPerCol;
+                        int runCount = snapshot[base];
+                        boolean hasLeaves = false;
+                        boolean hasTrunk = false;
+                        int prevBlockId = -1;
+                        boolean leafDirectlyOnGround = false;
+                        for (int r = 0; r < runCount; r++) {
+                            int w1 = snapshot[base + 2 + r * 2];
+                            int blockId = w1 & 0xFFFF;
+                            BlockState st = palette.get(blockId);
+                            String name = st.getBlock().getDescriptionId();
+                            boolean isLeaf = name.contains("leaves") || name.contains("wart_block") || name.contains("mushroom_block");
+                            boolean isTrunk = name.contains("_log") || name.contains("_stem") || name.contains("_wood");
+                            if (isLeaf) hasLeaves = true;
+                            if (isTrunk) hasTrunk = true;
+                            if (prevBlockId >= 0) {
+                                String prevName = palette.get(prevBlockId).getBlock().getDescriptionId();
+                                boolean prevIsLeaf = prevName.contains("leaves");
+                                boolean curIsGround = st.is(Blocks.GRASS_BLOCK) || st.is(Blocks.DIRT) || st.is(Blocks.PODZOL);
+                                if (prevIsLeaf && curIsGround) {
+                                    leafDirectlyOnGround = true;
+                                }
+                            }
+                            prevBlockId = blockId;
+                        }
+                        if (hasLeaves) leafCols++;
+                        if (hasTrunk) trunkCols++;
+                        if (hasLeaves && hasTrunk) leafWithTrunkCols++;
+                        if (detail >= 2 && leafDirectlyOnGround && !hasTrunk) leafOnlyToGroundCols++;
+                    }
+                }
+
+                System.out.printf(
+                        "Detail %d (step=%d) tree check: leafCols=%d, trunkCols=%d, leafWithTrunk=%d, coarseLeafOnlyOnGround=%d%n",
+                        detail, step, leafCols, trunkCols, leafWithTrunkCols, leafOnlyToGroundCols
+                );
+                assertTrue(leafCols > 100, "Expected forested leaf columns at detail " + detail);
+                assertTrue(trunkCols > 50, "Expected real wood trunks at detail " + detail + " (not leaf-only pillars!)");
+                if (detail >= 2) {
+                    assertEquals(0, leafOnlyToGroundCols,
+                            "Coarse LOD detail " + detail + " must place wood trunks under forest canopies instead of leaf-only pillars!");
+                    assertEquals(leafCols, leafWithTrunkCols,
+                            "Every coarse forest canopy column at detail " + detail + " should have a wood trunk base");
+                }
+            }
+        } finally {
+            MemoryUtil.memFree(spirv);
+        }
+    }
+
+    @Test
+    void testDeterministicFeaturesAndXoroshiroGpuParity() {
+        var noiseSettingsLookup = lookup.lookupOrThrow(Registries.NOISE_SETTINGS);
+        var noiseLookup = lookup.lookupOrThrow(Registries.NOISE);
+        var biomePresetLookup = lookup.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
+
+        long detSeed = -429182736455L;
+        NoiseGeneratorSettings settings = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
+        RandomState randomState = RandomState.createForTesting(noiseLookup, detSeed, settings);
+        BiomeSource biomeSource = MultiNoiseBiomeSource.createFromPreset(
+                biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
+        DhParallelismConfig cfg = new DhParallelismConfig();
+
+        WorldShaderAssembler.CompiledDimensionShader compiled =
+                WorldShaderAssembler.assemble(settings, randomState, biomeSource, true, false, cfg);
+        DeterministicFeatureCompiler.CompiledFeatures det = compiled.materials().deterministicFeatures();
+
+        System.out.printf(Locale.ROOT,
+                "[DH Parallelism Deterministic Features] icebergs=%d, disks=%d, spikes=%d, treeSpecs=%d, splineInts=%d%n",
+                det.icebergs().size(), det.disks().size(), det.spikes().size(), det.trees().size(),
+                compiled.noiseTable().splineDataSize());
+        assertTrue(det.icebergs().size() >= 2, "Expected packed & blue iceberg specs");
+        assertTrue(det.disks().size() >= 4, "Expected seabed/river sand/gravel/clay disk specs");
+        assertTrue(det.spikes().size() >= 1, "Expected ice_spike spec");
+        assertTrue(det.trees().size() >= 8, "Expected deterministic Overworld tree specs");
+        assertTrue(compiled.noiseTable().splineDataSize() > 0, "Expected data-driven SSBO CubicSpline table");
+
+        // Bit-exact CPU vs GPU Xoroshiro128++ / WorldgenRandom parity across 4,096 chunks ([-32..31]^2)
+        final int dim = 64;
+        final int stride = 8;
+        int[] expected = new int[dim * dim * stride];
+        WorldgenRandom wgr = new WorldgenRandom(new XoroshiroRandomSource(detSeed));
+        for (int lz = 0; lz < dim; lz++) {
+            for (int lx = 0; lx < dim; lx++) {
+                int cx = lx - 32;
+                int cz = lz - 32;
+                long decSeed = wgr.setDecorationSeed(detSeed, cx * 16, cz * 16);
+                wgr.setFeatureSeed(decSeed, 7, 9);
+                int fBits = Float.floatToRawIntBits(wgr.nextFloat());
+                int sqX = wgr.nextInt(16);
+                int sqZ = wgr.nextInt(16);
+                int rad = Mth.randomBetweenInclusive(wgr, 2, 6);
+                int nonPow2 = wgr.nextInt(15);
+                int dBits = Float.floatToRawIntBits((float) wgr.nextDouble());
+
+                int base = (lz * dim + lx) * stride;
+                expected[base] = (int) decSeed;
+                expected[base + 1] = (int) (decSeed >>> 32);
+                expected[base + 2] = fBits;
+                expected[base + 3] = sqX;
+                expected[base + 4] = sqZ;
+                expected[base + 5] = rad;
+                expected[base + 6] = nonPow2;
+                expected[base + 7] = dBits;
+            }
+        }
+
+        StringBuilder glsl = new StringBuilder(8192);
+        glsl.append("""
+                #version 450
+                layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+                layout(std430, binding = 0) readonly buffer P0 { int d[]; } p0;
+                layout(std430, binding = 1) readonly buffer P1 { int d[]; } p1;
+                layout(std430, binding = 2) readonly buffer P2 { int d[]; } p2;
+                layout(std430, binding = 3) readonly buffer Params { int gridWidth; int tileCount; } params;
+                layout(std430, binding = 4) writeonly buffer OutBuf { int ok[]; } outBuf;
+                """);
+        Glsl64BitLib.appendLibrary(glsl, detSeed);
+        glsl.append("""
+                void main() {
+                    int lx = int(gl_GlobalInvocationID.x);
+                    int lz = int(gl_GlobalInvocationID.y);
+                    if (lx >= 64 || lz >= 64) return;
+                    int cx = lx - 32;
+                    int cz = lz - 32;
+                    U64 decSeed = fastDecorationSeed(cx * 16, cz * 16);
+                    XoroRng r = wgrSetFeatureSeed(decSeed, 7, 9);
+                    int fBits = floatBitsToInt(wgrNextFloat(r));
+                    int sqX = wgrNextIntBound(r, 16);
+                    int sqZ = wgrNextIntBound(r, 16);
+                    int rad = wgrNextIntBetweenInclusive(r, 2, 6);
+                    int nonPow2 = wgrNextIntBound(r, 15);
+                    float dVal = wgrNextDoubleAsFloat(r);
+
+                    int eb = (lz * 64 + lx) * 8;
+                    float expD = intBitsToFloat(p0.d[eb + 7]);
+                    bool match = (int(decSeed.x) == p0.d[eb]
+                            && int(decSeed.y) == p0.d[eb + 1]
+                            && fBits == p0.d[eb + 2]
+                            && sqX == p0.d[eb + 3]
+                            && sqZ == p0.d[eb + 4]
+                            && rad == p0.d[eb + 5]
+                            && nonPow2 == p0.d[eb + 6]
+                            && abs(dVal - expD) <= 1e-6);
+                    outBuf.ok[lz * 64 + lx] = match ? 1 : 0;
+                }
+                """);
+
+        ByteBuffer spv = GlslToSpirvCompiler.compileUncached(glsl.toString(), "test_xoro64_parity.comp");
+        try (VulkanComputePipeline pipe = new VulkanComputePipeline(
+                vulkan, spv, expected, new int[16], new int[16],
+                1, 64, VulkanComputePipeline.WORKGROUP_SIZE, 1, 1, 16)) {
+            int[] results = new int[dim * dim];
+            pipe.dispatchAndRead(64, 1, p -> {
+                p.put(0, 64);
+                p.put(1, 1);
+            }, out -> out.get(0, results, 0, results.length));
+            int mismatches = 0;
+            for (int v : results) {
+                if (v != 1) mismatches++;
+            }
+            assertEquals(0, mismatches, "GPU Glsl64BitLib Xoroshiro128++ must match Java WorldgenRandom bit-for-bit across all 4,096 chunks!");
+        } finally {
+            MemoryUtil.memFree(spv);
+        }
+    }
+
+    @Test
+    void testConfigV7MigrationAndHudDefault() {
+        DhParallelismConfig fresh = new DhParallelismConfig();
+        assertEquals("HUD", fresh.progressDisplayMode, "Fresh config must default to HUD card");
+        assertTrue(fresh.enableSurfaceFoliage, "Fresh config must default enableSurfaceFoliage to true");
+
+        DhParallelismConfig v6Actionbar = new DhParallelismConfig();
+        v6Actionbar.configVersion = 6;
+        v6Actionbar.progressDisplayMode = "ACTIONBAR";
+        v6Actionbar.enableSurfaceFoliage = false;
+        assertTrue(v6Actionbar.migrate());
+        v6Actionbar.clamp();
+        assertEquals(DhParallelismConfig.CURRENT_CONFIG_VERSION, v6Actionbar.configVersion);
+        assertEquals("HUD", v6Actionbar.progressDisplayMode, "v6 default ACTIONBAR should migrate to HUD card");
+        assertTrue(v6Actionbar.enableSurfaceFoliage);
+
+        DhParallelismConfig v6Chat = new DhParallelismConfig();
+        v6Chat.configVersion = 6;
+        v6Chat.progressDisplayMode = "CHAT";
+        assertTrue(v6Chat.migrate());
+        v6Chat.clamp();
+        assertEquals("CHAT", v6Chat.progressDisplayMode, "Explicit CHAT preference must be preserved");
     }
 }

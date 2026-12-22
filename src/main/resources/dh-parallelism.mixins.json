@@ -14,7 +14,9 @@
     "WorldGenerationQueueMixin"
   ],
   "client": [
-    "client.LevelLoadingScreenMixin"
+    "client.LevelLoadingScreenMixin",
+    "client.LodQuadTreeMixin",
+    "client.LodRenderSectionMixin"
   ],
   "injectors": {
     "defaultRequire": 1

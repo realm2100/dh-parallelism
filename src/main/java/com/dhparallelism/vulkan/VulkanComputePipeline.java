@@ -86,10 +86,14 @@ public final class VulkanComputePipeline implements AutoCloseable {
 
         VkDevice device = context.getDevice();
 
-        // Upload immutable worldgen tables into fast DEVICE_LOCAL VRAM
-        this.permsBuffer = context.createDeviceLocalBufferFromInts(permTableData, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        this.biomeTreeBuffer = context.createDeviceLocalBufferFromInts(biomeTreeData, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        this.clayBandsBuffer = context.createDeviceLocalBufferFromInts(clayBandsData, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        // Upload all immutable worldgen tables into fast DEVICE_LOCAL VRAM in ONE batched transfer & fence
+        VulkanComputeContext.BufferAllocation[] staticBufs = context.createDeviceLocalBuffersFromInts(
+                new int[][]{permTableData, biomeTreeData, clayBandsData},
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        );
+        this.permsBuffer = staticBufs[0];
+        this.biomeTreeBuffer = staticBufs[1];
+        this.clayBandsBuffer = staticBufs[2];
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // 1. Shader module

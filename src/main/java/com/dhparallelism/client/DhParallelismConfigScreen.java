@@ -24,17 +24,21 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
     private static final List<Integer> COMPUTE_SLOT_OPTIONS = List.of(2, 4, 8, 12, 16);
     private static final List<Integer> STEP_Y_OPTIONS = List.of(1, 2, 4, 8);
     private static final List<Integer> MAX_DETAIL_OPTIONS = List.of(4, 6, 8, 10, 12);
-    private static final List<Integer> LOOKAHEAD_OPTIONS = List.of(0, 32, 64, 96, 128, 192, 256);
+    private static final List<Integer> LAZY_DETAIL0_OPTIONS = List.of(0, 12, 16, 24, 32, 48, 64, -1);
+    private static final List<Integer> LOOKAHEAD_OPTIONS = List.of(0, 16, 32, 64, 96, 128, 192, 256);
     private static final List<Integer> HIGH_RD_WARN_OPTIONS = List.of(256, 384, 512, 768, 1024);
-    private static final List<String> PROGRESS_DISPLAY_OPTIONS = List.of("ACTIONBAR", "CHAT", "LOG", "OFF");
+    private static final List<String> PROGRESS_DISPLAY_OPTIONS = List.of("HUD", "ACTIONBAR", "CHAT", "LOG", "OFF");
+    private static final List<String> GPU_THROTTLE_OPTIONS = List.of("SMOOTH", "BALANCED", "FAST", "UNLIMITED");
 
     private final DhParallelismConfig config;
     private CycleButton<Boolean> treesButton;
     private CycleButton<Boolean> iceFeaturesButton;
     private CycleButton<Boolean> snowButton;
+    private CycleButton<Boolean> foliageButton;
     private CycleButton<Boolean> gpuChunkStepsButton;
     private CycleButton<Boolean> skipBuriedButton;
     private CycleButton<Integer> maxDetailButton;
+    private CycleButton<Integer> lazyDetail0Button;
 
     public DhParallelismConfigScreen(Screen lastScreen) {
         super(lastScreen, Minecraft.getInstance().options, Component.literal("DH Parallelism Configuration"));
@@ -64,12 +68,16 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
                     config.parityMode = parity;
                     config.enableProceduralTrees = !parity;
                     config.enableProceduralIceFeatures = !parity;
+                    config.enableSurfaceFoliage = !parity;
                     config.enableSnowAndIce = true;
                     if (treesButton != null) {
                         treesButton.setValue(config.enableProceduralTrees);
                     }
                     if (iceFeaturesButton != null) {
                         iceFeaturesButton.setValue(config.enableProceduralIceFeatures);
+                    }
+                    if (foliageButton != null) {
+                        foliageButton.setValue(config.enableSurfaceFoliage);
                     }
                     if (snowButton != null) {
                         snowButton.setValue(config.enableSnowAndIce);
@@ -87,9 +95,10 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
                 });
 
         String currentHud = PROGRESS_DISPLAY_OPTIONS.contains(config.progressDisplayMode)
-                ? config.progressDisplayMode : "ACTIONBAR";
+                ? config.progressDisplayMode : "HUD";
         CycleButton<String> progressHudButton = CycleButton.<String>builder(
                         v -> Component.literal(switch (v) {
+                            case "HUD" -> "HUD Card";
                             case "ACTIONBAR" -> "Actionbar";
                             case "CHAT" -> "Chat";
                             case "LOG" -> "Log Only";
@@ -97,7 +106,7 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
                         }), currentHud)
                 .withValues(PROGRESS_DISPLAY_OPTIONS)
                 .withTooltip(v -> Tooltip.create(Component.literal(
-                        "Controls DH Parallelism's own GPU generation progress indicator completely independently of Distant Horizons' progress setting (eliminates overlay fighting and ETA: 0s flashes).")))
+                        "Controls DH Parallelism's own GPU generation progress indicator completely independently of Distant Horizons' progress setting:\n• HUD Card (default): auto-fading top-right progress card\n• Actionbar / Chat / Log Only / OFF")))
                 .create(0, 0, 150, 20, Component.literal("Progress HUD"), (btn, val) -> {
                     config.progressDisplayMode = val;
                     saveAndNotify();
@@ -150,14 +159,22 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
                 });
         this.list.addSmall(this.snowButton, materialRulesButton);
 
+        this.foliageButton = CycleButton.onOffBuilder(config.enableSurfaceFoliage)
+                .withTooltip(v -> Tooltip.create(Component.literal(
+                        "Generates biome-matched surface & underwater vegetation (bamboo, sugar cane, grass, ferns, flowers, pink petals, seagrass, kelp, and warm-ocean coral reefs) on GPU LODs.\nApplies immediately to newly generated LODs.")))
+                .create(0, 0, 150, 20, Component.literal("Foliage & Seabed"), (btn, val) -> {
+                    config.enableSurfaceFoliage = val;
+                    saveAndNotify();
+                });
+
         CycleButton<Boolean> fluidButton = CycleButton.onOffBuilder(config.enableSeaLevelFluid)
                 .withTooltip(v -> Tooltip.create(Component.literal(
                         "Fills oceans/rivers with water (Overworld) and lava seas (Nether) up to sea level.\nRequires rejoining the world to recompile shaders.")))
-                .create(0, 0, 310, 20, Component.literal("Sea-Level Fluids"), (btn, val) -> {
+                .create(0, 0, 150, 20, Component.literal("Sea-Level Fluids"), (btn, val) -> {
                     config.enableSeaLevelFluid = val;
                     saveAndNotify();
                 });
-        this.list.addBig(fluidButton);
+        this.list.addSmall(this.foliageButton, fluidButton);
 
         this.list.addHeader(Component.literal("Parity Mode Chunk Acceleration").withStyle(ChatFormatting.GOLD));
 
@@ -178,7 +195,37 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
                 });
         this.list.addSmall(this.gpuChunkStepsButton, this.skipBuriedButton);
 
-        this.list.addHeader(Component.literal("Performance & Vulkan Tuning").withStyle(ChatFormatting.GOLD));
+        this.list.addHeader(Component.literal("Performance, CPU Backpressure & Vulkan Tuning").withStyle(ChatFormatting.GOLD));
+
+        String currentThrottle = GPU_THROTTLE_OPTIONS.contains(config.gpuThrottleMode)
+                ? config.gpuThrottleMode : "BALANCED";
+        CycleButton<String> throttleButton = CycleButton.<String>builder(
+                        v -> Component.literal(switch (v) {
+                            case "SMOOTH" -> "Smooth (30%)";
+                            case "FAST" -> "Fast (85%)";
+                            case "UNLIMITED" -> "Unlimited";
+                            default -> "Balanced (60%)";
+                        }), currentThrottle)
+                .withValues(GPU_THROTTLE_OPTIONS)
+                .withTooltip(v -> Tooltip.create(Component.literal(
+                        "Paces GPU compute bursts and DH queue concurrency so Minecraft stays buttery smooth:\n"
+                                + "• Smooth (30%): lightest CPU/GPU impact\n"
+                                + "• Balanced (60%, default): smooth FPS + high throughput\n"
+                                + "• Fast (85%): faster worldgen\n"
+                                + "• Unlimited: 100% uncapped pre-gen / benchmark throughput\nApplies immediately.")))
+                .create(0, 0, 150, 20, Component.literal("GPU Throttle"), (btn, val) -> {
+                    config.gpuThrottleMode = val;
+                    saveAndNotify();
+                });
+
+        CycleButton<Boolean> backpressureButton = CycleButton.onOffBuilder(config.dhCpuBackpressure)
+                .withTooltip(v -> Tooltip.create(Component.literal(
+                        "Automatically paces GPU dispatches when Distant Horizons' downstream CPU workers (meshing, SQLite saves, downsampling) are backed up — preventing 100% CPU spikes during generation.\nIgnored in Unlimited throttle mode.")))
+                .create(0, 0, 150, 20, Component.literal("CPU Backpressure"), (btn, val) -> {
+                    config.dhCpuBackpressure = val;
+                    saveAndNotify();
+                });
+        this.list.addSmall(throttleButton, backpressureButton);
 
         int currentSlots = closestOption(COMPUTE_SLOT_OPTIONS, config.computeSlots);
         CycleButton<Integer> slotsButton = CycleButton.<Integer>builder(
@@ -223,9 +270,30 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
                     if (this.maxDetailButton != null) {
                         this.maxDetailButton.active = !val;
                     }
+                    if (this.lazyDetail0Button != null) {
+                        this.lazyDetail0Button.active = !val;
+                    }
                     saveAndNotify();
                 });
         this.list.addSmall(forceDetail0Button, this.maxDetailButton);
+
+        int currentLazyD0 = LAZY_DETAIL0_OPTIONS.contains(config.lazyDetail0RadiusChunks)
+                ? config.lazyDetail0RadiusChunks
+                : (config.lazyDetail0RadiusChunks < 0 ? -1 : closestPositiveOption(LAZY_DETAIL0_OPTIONS, config.lazyDetail0RadiusChunks));
+        this.lazyDetail0Button = CycleButton.<Integer>builder(
+                        v -> Component.literal(v == 0 ? "Zoom Only" : (v < 0 ? "DH Default" : v + " ch + Zoom")),
+                        currentLazyD0)
+                .withValues(LAZY_DETAIL0_OPTIONS)
+                .withTooltip(v -> Tooltip.create(Component.literal(
+                        "Lazy / zoom-aware Detail-0 LOD radius (default: 16 ch + Zoom).\n"
+                                + "Defers 1x1 Detail-0 LODs beyond this radius until you walk closer or zoom in with a spyglass / zoom mod.\n"
+                                + "Applies immediately.")))
+                .create(0, 0, 310, 20, Component.literal("Detail-0 Radius"), (btn, val) -> {
+                    config.lazyDetail0RadiusChunks = val;
+                    saveAndNotify();
+                });
+        this.lazyDetail0Button.active = !config.forceDetail0Everywhere;
+        this.list.addBig(this.lazyDetail0Button);
 
         this.list.addHeader(Component.literal("Multiplayer & Lookahead Pre-Gen").withStyle(ChatFormatting.GOLD));
 
@@ -291,11 +359,14 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
         config.preferredGpuIndex = defaults.preferredGpuIndex;
         config.maxDetailLevel = defaults.maxDetailLevel;
         config.forceDetail0Everywhere = defaults.forceDetail0Everywhere;
+        config.lazyDetail0RadiusChunks = defaults.lazyDetail0RadiusChunks;
         config.enableMultiplayerSeedGen = defaults.enableMultiplayerSeedGen;
         config.lookaheadBufferChunks = defaults.lookaheadBufferChunks;
         config.highRenderDistanceWarningThreshold = defaults.highRenderDistanceWarningThreshold;
         config.verticalSampleStep = defaults.verticalSampleStep;
         config.computeSlots = defaults.computeSlots;
+        config.gpuThrottleMode = defaults.gpuThrottleMode;
+        config.dhCpuBackpressure = defaults.dhCpuBackpressure;
         config.maxRunsPerColumn = defaults.maxRunsPerColumn;
         config.enableMaterialRules = defaults.enableMaterialRules;
         config.parityMode = defaults.parityMode;
@@ -330,6 +401,20 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
         int best = options.get(0);
         int bestDist = Math.abs(value - best);
         for (int opt : options) {
+            int d = Math.abs(value - opt);
+            if (d < bestDist) {
+                bestDist = d;
+                best = opt;
+            }
+        }
+        return best;
+    }
+
+    private static int closestPositiveOption(List<Integer> options, int value) {
+        int best = 16;
+        int bestDist = Integer.MAX_VALUE;
+        for (int opt : options) {
+            if (opt < 0) continue;
             int d = Math.abs(value - opt);
             if (d < bestDist) {
                 bestDist = d;

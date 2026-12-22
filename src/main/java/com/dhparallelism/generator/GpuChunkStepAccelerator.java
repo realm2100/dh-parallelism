@@ -336,10 +336,10 @@ public final class GpuChunkStepAccelerator implements AutoCloseable {
             section.acquire();
         }
         try {
-            for (int lx = 0; lx < 16; lx++) {
-                int rowBase = lx * 16;
-                for (int lz = 0; lz < 16; lz++) {
-                    int base = chunkIntOffset + (rowBase + lz) * intsPerCol;
+            for (int lz = 0; lz < 16; lz++) {
+                int rowBase = lz * 16;
+                for (int lx = 0; lx < 16; lx++) {
+                    int base = chunkIntOffset + (rowBase + lx) * intsPerCol;
                     int runCount = output.get(base);
                     if (runCount <= 0) {
                         continue;

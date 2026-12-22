@@ -20,8 +20,9 @@ public abstract class GeneratedFullDataSourceProviderMixin {
         WorldGeneratorManager manager = DhParallelismMod.getManager();
         if (manager != null && manager.getConfig().enabled && !manager.getActiveGenerators().isEmpty()) {
             int current = cir.getReturnValue();
-            if (current < 256) {
-                cir.setReturnValue(256);
+            int targetFloor = manager.getConfig().getDhQueueFloor();
+            if (current < targetFloor) {
+                cir.setReturnValue(targetFloor);
             }
         }
     }

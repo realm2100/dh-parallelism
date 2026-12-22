@@ -3,9 +3,11 @@ package com.dhparallelism.compiler;
 import net.minecraft.core.Holder;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
+import net.minecraft.world.level.levelgen.Noises;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.VerticalAnchor;
 import net.minecraft.world.level.levelgen.material.MaterialSystem;
@@ -37,7 +39,8 @@ public final class MaterialRuleGlslCompiler {
             int iceBlockId,
             int snowLayerBlockId,
             int snowBlockId,
-            int spruceLeavesBlockId
+            int spruceLeavesBlockId,
+            DeterministicFeatureCompiler.CompiledFeatures deterministicFeatures
     ) {}
 
     private final RandomState randomState;
@@ -65,17 +68,19 @@ public final class MaterialRuleGlslCompiler {
             NoiseGeneratorSettings settings,
             RandomState randomState,
             NoiseLayerTable noiseTable,
+            BiomeSource biomeSource,
             BiomeTreeCompiler.CompiledBiomes compiledBiomes,
             boolean enableMaterialRules,
             boolean enableProceduralTrees,
             boolean enableSnowAndIce
     ) {
         MaterialRuleGlslCompiler compiler = new MaterialRuleGlslCompiler(randomState, noiseTable, compiledBiomes);
-        return compiler.compileInternal(settings, enableMaterialRules, enableProceduralTrees, enableSnowAndIce);
+        return compiler.compileInternal(settings, biomeSource, enableMaterialRules, enableProceduralTrees, enableSnowAndIce);
     }
 
     private CompiledMaterials compileInternal(
             NoiseGeneratorSettings settings,
+            BiomeSource biomeSource,
             boolean enableMaterialRules,
             boolean enableProceduralTrees,
             boolean enableSnowAndIce
@@ -110,23 +115,27 @@ public final class MaterialRuleGlslCompiler {
         NoiseLayerTable.NoiseStackRef clayOffRef = registerNoise("mat_clay_off", NoiseReflector.getClayBandsOffsetNoise(materialSystem), 1.0, 0.0);
 
         helpers.append("int evalSurfaceDepth(float lx, float lz, int wx, int wz) {\n");
-        helpers.append("    float n = evalNoiseStack(").append(surfaceRef.firstOctaveIndex()).append(", ")
+        helpers.append("    float n = ").append(surfaceRef.glslFuncName()).append("(").append(surfaceRef.firstOctaveIndex()).append(", ")
                 .append(surfaceRef.octaveCount()).append(", lx, 0.0, lz);\n");
         helpers.append("    float r = hash01(wx, 0, wz, 0x9E3779B9u) * 0.25;\n");
         helpers.append("    return int(n * 2.75 + 3.0 + r);\n");
         helpers.append("}\n");
         helpers.append("float evalSurfaceSecondary(float lx, float lz) {\n");
-        helpers.append("    return evalNoiseStack(").append(surfaceSecRef.firstOctaveIndex()).append(", ")
+        helpers.append("    return ").append(surfaceSecRef.glslFuncName()).append("(").append(surfaceSecRef.firstOctaveIndex()).append(", ")
                 .append(surfaceSecRef.octaveCount()).append(", lx, 0.0, lz);\n");
         helpers.append("}\n");
         helpers.append("uint evalClayBand(float lx, float lz, int wy) {\n");
-        helpers.append("    int off = int(round(evalNoiseStack(").append(clayOffRef.firstOctaveIndex()).append(", ")
+        helpers.append("    int off = int(round(").append(clayOffRef.glslFuncName()).append("(").append(clayOffRef.firstOctaveIndex()).append(", ")
                 .append(clayOffRef.octaveCount()).append(", lx, 0.0, lz) * 4.0));\n");
         helpers.append("    int idx = imod(wy + off, ").append(clayBandIds.length).append(");\n");
         helpers.append("    return clayBands.ids[idx];\n");
         helpers.append("}\n");
+        helpers.append("bool matchBiomeMask(uint b, uvec4 mask) {\n");
+        helpers.append("    return b < 128u && ((mask[b >> 5u] >> (b & 31u)) & 1u) != 0u;\n");
+        helpers.append("}\n");
 
         emitBiomeTempHelper();
+        emitFrozenOceanExtensionHelpers(enableProceduralTrees);
 
         StringBuilder evalMat = new StringBuilder();
         evalMat.append("uint evalMaterialBlock(\n");
@@ -148,7 +157,14 @@ public final class MaterialRuleGlslCompiler {
         int snowBlockId = internBlock(Blocks.SNOW_BLOCK.defaultBlockState());
         int spruceLeavesBlockId = enableProceduralTrees ? internBlock(Blocks.SPRUCE_LEAVES.defaultBlockState()) : BLOCK_ID_AIR;
 
+        // Compile deterministic vanilla Xoroshiro128++ feature specs (icebergs, seabed/river disks, ice spikes, trees)
+        // BEFORE emitting block metadata tables so all feature blocks get light/soil/disk-class metadata!
+        DeterministicFeatureCompiler.CompiledFeatures detFeatures = DeterministicFeatureCompiler.compile(
+                biomeSource, compiledBiomes, this::internBlock, enableProceduralTrees);
+
         emitBiomeTreeTable(enableProceduralTrees);
+        emitBiomeFoliageTable(enableProceduralTrees);
+        emitBiomeAquaticTable(enableProceduralTrees);
         emitBlockMetadataTables();
 
         return new CompiledMaterials(
@@ -162,8 +178,35 @@ public final class MaterialRuleGlslCompiler {
                 iceBlockId,
                 snowLayerBlockId,
                 snowBlockId,
-                spruceLeavesBlockId
+                spruceLeavesBlockId,
+                detFeatures
         );
+    }
+
+    /** Picks the most representative visual BlockState (e.g. UPPER half for double-tall flowers/grass). */
+    private static BlockState displayState(net.minecraft.world.level.block.Block b) {
+        BlockState st = b.defaultBlockState();
+        if (st.hasProperty(net.minecraft.world.level.block.DoublePlantBlock.HALF)) {
+            return st.setValue(
+                    net.minecraft.world.level.block.DoublePlantBlock.HALF,
+                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER);
+        }
+        return st;
+    }
+
+    private static BlockState matureState(net.minecraft.world.level.block.Block b) {
+        BlockState st = b.defaultBlockState();
+        for (var prop : st.getProperties()) {
+            if ("age".equals(prop.getName())
+                    && prop instanceof net.minecraft.world.level.block.state.properties.IntegerProperty ip) {
+                int max = 0;
+                for (int v : ip.getPossibleValues()) {
+                    if (v > max) max = v;
+                }
+                return st.setValue(ip, max);
+            }
+        }
+        return st;
     }
 
     private record TreeSpec(
@@ -327,6 +370,192 @@ public final class MaterialRuleGlslCompiler {
         helpers.append("}\n");
     }
 
+    private record FoliageSpec(
+            int style,           // 1=grass/flowers, 2=bamboo_jungle, 3=fern/berry taiga, 4=desert/badlands dead bush, 5=nether roots
+            int grassChance,     // 0..255
+            int flowerChance,    // 0..255
+            int tallChance,      // 0..255 (chance a grass hit becomes 2-high tall_grass/large_fern, or bamboo density)
+            BlockState primary,
+            BlockState tall,
+            BlockState flower1,
+            BlockState flower2
+    ) {}
+
+    private static FoliageSpec foliageSpecForBiome(String path) {
+        return switch (path) {
+            case "bamboo_jungle" -> new FoliageSpec(2, 60, 12, 58,
+                    Blocks.BAMBOO.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+                    Blocks.SHORT_GRASS.defaultBlockState(), Blocks.FERN.defaultBlockState());
+            case "sunflower_plains" -> new FoliageSpec(1, 56, 36, 48,
+                    Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+                    displayState(Blocks.SUNFLOWER), Blocks.DANDELION.defaultBlockState());
+            case "flower_forest" -> new FoliageSpec(1, 44, 52, 32,
+                    Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+                    Blocks.POPPY.defaultBlockState(), Blocks.CORNFLOWER.defaultBlockState());
+            case "meadow" -> new FoliageSpec(1, 52, 46, 36,
+                    Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+                    Blocks.CORNFLOWER.defaultBlockState(), Blocks.ALLIUM.defaultBlockState());
+            case "plains" -> new FoliageSpec(1, 52, 10, 30,
+                    Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+                    Blocks.DANDELION.defaultBlockState(), Blocks.POPPY.defaultBlockState());
+            case "savanna", "savanna_plateau", "windswept_savanna" -> new FoliageSpec(1, 58, 4, 55,
+                    Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+                    Blocks.DANDELION.defaultBlockState(), Blocks.POPPY.defaultBlockState());
+            case "forest", "birch_forest", "old_growth_birch_forest", "dark_forest", "dappled_forest" -> new FoliageSpec(1, 40, 12, 24,
+                    Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+                    Blocks.DANDELION.defaultBlockState(), Blocks.LILY_OF_THE_VALLEY.defaultBlockState());
+            case "cherry_grove" -> new FoliageSpec(1, 32, 36, 16,
+                    Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+                    Blocks.PINK_PETALS.defaultBlockState(), Blocks.PINK_PETALS.defaultBlockState());
+            case "jungle", "sparse_jungle" -> new FoliageSpec(1, 62, 10, 42,
+                    Blocks.FERN.defaultBlockState(), displayState(Blocks.LARGE_FERN),
+                    Blocks.SHORT_GRASS.defaultBlockState(), Blocks.POPPY.defaultBlockState());
+            case "taiga", "old_growth_pine_taiga", "old_growth_spruce_taiga", "windswept_forest" -> new FoliageSpec(3, 42, 12, 30,
+                    Blocks.FERN.defaultBlockState(), displayState(Blocks.LARGE_FERN),
+                    matureState(Blocks.SWEET_BERRY_BUSH), Blocks.SHORT_GRASS.defaultBlockState());
+            case "swamp", "mangrove_swamp" -> new FoliageSpec(1, 46, 18, 28,
+                    Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+                    Blocks.BLUE_ORCHID.defaultBlockState(), Blocks.FERN.defaultBlockState());
+            case "windswept_hills", "windswept_gravelly_hills", "wooded_badlands", "river" -> new FoliageSpec(1, 24, 4, 16,
+                    Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+                    Blocks.DANDELION.defaultBlockState(), Blocks.POPPY.defaultBlockState());
+            case "desert", "badlands", "eroded_badlands" -> new FoliageSpec(4, 6, 0, 0,
+                    Blocks.DEAD_BUSH.defaultBlockState(), Blocks.DEAD_BUSH.defaultBlockState(),
+                    Blocks.DEAD_BUSH.defaultBlockState(), Blocks.DEAD_BUSH.defaultBlockState());
+            case "crimson_forest" -> new FoliageSpec(5, 36, 12, 0,
+                    Blocks.CRIMSON_ROOTS.defaultBlockState(), Blocks.CRIMSON_ROOTS.defaultBlockState(),
+                    Blocks.CRIMSON_FUNGUS.defaultBlockState(), Blocks.CRIMSON_ROOTS.defaultBlockState());
+            case "warped_forest" -> new FoliageSpec(5, 36, 12, 0,
+                    Blocks.WARPED_ROOTS.defaultBlockState(), Blocks.WARPED_ROOTS.defaultBlockState(),
+                    Blocks.WARPED_FUNGUS.defaultBlockState(), Blocks.WARPED_ROOTS.defaultBlockState());
+            default -> null;
+        };
+    }
+
+    private void emitBiomeFoliageTable(boolean enableProceduralTrees) {
+        List<Holder<Biome>> palette = compiledBiomes.biomePalette();
+        int count = Math.max(1, palette.size());
+        int sugarCaneId = internBlock(Blocks.SUGAR_CANE.defaultBlockState());
+        helpers.append("const uint BLOCK_SUGAR_CANE = ").append(sugarCaneId).append("u;\n");
+        helpers.append("const uvec4 BIOME_FOLIAGE_CFG[").append(count).append("] = uvec4[](");
+        if (palette.isEmpty()) {
+            helpers.append("uvec4(0u)");
+        } else {
+            for (int i = 0; i < palette.size(); i++) {
+                if (i > 0) helpers.append(", ");
+                FoliageSpec spec = null;
+                if (enableProceduralTrees) {
+                    String path = palette.get(i).unwrapKey()
+                            .map(k -> k.identifier().getPath())
+                            .orElse("");
+                    spec = foliageSpecForBiome(path);
+                }
+                if (spec == null) {
+                    helpers.append("uvec4(0u)");
+                } else {
+                    int pId = internBlock(spec.primary());
+                    int tId = internBlock(spec.tall());
+                    int f1Id = internBlock(spec.flower1());
+                    int f2Id = internBlock(spec.flower2());
+                    int packedRates = (spec.grassChance() & 0xFF)
+                            | ((spec.flowerChance() & 0xFF) << 8)
+                            | ((spec.tallChance() & 0xFF) << 16);
+                    int packedPrimary = (pId & 0xFFFF) | ((tId & 0xFFFF) << 16);
+                    int packedFlowers = (f1Id & 0xFFFF) | ((f2Id & 0xFFFF) << 16);
+                    helpers.append("uvec4(")
+                            .append(spec.style()).append("u, ")
+                            .append(Integer.toUnsignedString(packedRates)).append("u, ")
+                            .append(Integer.toUnsignedString(packedPrimary)).append("u, ")
+                            .append(Integer.toUnsignedString(packedFlowers)).append("u)");
+                }
+            }
+        }
+        helpers.append(");\n");
+        helpers.append("uvec4 getBiomeFoliageCfg(uint biomeId) {\n");
+        helpers.append("    return BIOME_FOLIAGE_CFG[min(biomeId, ").append(count - 1).append("u)];\n");
+        helpers.append("}\n");
+    }
+
+    private record AquaticSpec(int seagrassChance, int tallChance, int kelpChance, int flags) {}
+
+    private static AquaticSpec aquaticSpecForBiome(String path) {
+        return switch (path) {
+            case "warm_ocean" -> new AquaticSpec(165, 90, 0, 1); // seagrass + warm-ocean coral reefs
+            case "lukewarm_ocean", "deep_lukewarm_ocean" -> new AquaticSpec(150, 90, 72, 0);
+            case "ocean", "deep_ocean" -> new AquaticSpec(122, 76, 56, 0);
+            case "cold_ocean", "deep_cold_ocean" -> new AquaticSpec(108, 64, 92, 0);
+            case "frozen_ocean", "deep_frozen_ocean" -> new AquaticSpec(32, 24, 0, 0);
+            case "river" -> new AquaticSpec(84, 38, 0, 0);
+            case "swamp", "mangrove_swamp" -> new AquaticSpec(115, 52, 0, 0);
+            default -> null;
+        };
+    }
+
+    private void emitBiomeAquaticTable(boolean enableAquatic) {
+        List<Holder<Biome>> palette = compiledBiomes.biomePalette();
+        int count = Math.max(1, palette.size());
+        int seagrassId = enableAquatic ? internBlock(Blocks.SEAGRASS.defaultBlockState()) : BLOCK_ID_AIR;
+        int tallSeagrassId = enableAquatic ? internBlock(displayState(Blocks.TALL_SEAGRASS)) : BLOCK_ID_AIR;
+        int kelpId = enableAquatic ? internBlock(Blocks.KELP.defaultBlockState()) : BLOCK_ID_AIR;
+        int kelpPlantId = enableAquatic ? internBlock(Blocks.KELP_PLANT.defaultBlockState()) : BLOCK_ID_AIR;
+        int[] coralIds = enableAquatic ? new int[]{
+                internBlock(Blocks.TUBE_CORAL_BLOCK.defaultBlockState()),
+                internBlock(Blocks.BRAIN_CORAL_BLOCK.defaultBlockState()),
+                internBlock(Blocks.BUBBLE_CORAL_BLOCK.defaultBlockState()),
+                internBlock(Blocks.FIRE_CORAL_BLOCK.defaultBlockState()),
+                internBlock(Blocks.HORN_CORAL_BLOCK.defaultBlockState())
+        } : new int[]{0, 0, 0, 0, 0};
+
+        // Vanilla kelp_cold / kelp_warm use NoiseBasedCountPlacement(noise_factor=80.0) on Biome.BIOME_INFO_NOISE
+        NoiseLayerTable.NoiseStackRef kelpNoiseRef = registerNoise(
+                "biome_info_kelp80", Biome.BIOME_INFO_NOISE, 1.0 / 80.0, 0.0);
+        helpers.append("float evalKelpDensityNoise(float lx, float lz) {\n");
+        helpers.append("    return ").append(kelpNoiseRef.glslFuncName()).append("(")
+                .append(kelpNoiseRef.firstOctaveIndex()).append(", ")
+                .append(kelpNoiseRef.octaveCount()).append(", lx, 0.0, lz);\n");
+        helpers.append("}\n");
+
+        helpers.append("const uint BLOCK_SEAGRASS = ").append(seagrassId).append("u;\n");
+        helpers.append("const uint BLOCK_TALL_SEAGRASS = ").append(tallSeagrassId).append("u;\n");
+        helpers.append("const uint BLOCK_KELP = ").append(kelpId).append("u;\n");
+        helpers.append("const uint BLOCK_KELP_PLANT = ").append(kelpPlantId).append("u;\n");
+        helpers.append("const uint BLOCK_CORALS[5] = uint[](")
+                .append(coralIds[0]).append("u, ")
+                .append(coralIds[1]).append("u, ")
+                .append(coralIds[2]).append("u, ")
+                .append(coralIds[3]).append("u, ")
+                .append(coralIds[4]).append("u);\n");
+
+        helpers.append("const uint BIOME_AQUATIC_CFG[").append(count).append("] = uint[](");
+        if (palette.isEmpty()) {
+            helpers.append("0u");
+        } else {
+            for (int i = 0; i < palette.size(); i++) {
+                if (i > 0) helpers.append(", ");
+                AquaticSpec spec = null;
+                if (enableAquatic) {
+                    String path = palette.get(i).unwrapKey()
+                            .map(k -> k.identifier().getPath())
+                            .orElse("");
+                    spec = aquaticSpecForBiome(path);
+                }
+                if (spec == null) {
+                    helpers.append("0u");
+                } else {
+                    int packed = (spec.seagrassChance() & 0xFF)
+                            | ((spec.tallChance() & 0xFF) << 8)
+                            | ((spec.kelpChance() & 0xFF) << 16)
+                            | ((spec.flags() & 0xFF) << 24);
+                    helpers.append(Integer.toUnsignedString(packed)).append("u");
+                }
+            }
+        }
+        helpers.append(");\n");
+        helpers.append("uint getBiomeAquaticCfg(uint biomeId) {\n");
+        helpers.append("    return BIOME_AQUATIC_CFG[min(biomeId, ").append(count - 1).append("u)];\n");
+        helpers.append("}\n");
+    }
+
     private static int classifySoilKind(BlockState state) {
         if (state.is(Blocks.GRASS_BLOCK) || state.is(Blocks.DIRT) || state.is(Blocks.COARSE_DIRT)
                 || state.is(Blocks.PODZOL) || state.is(Blocks.ROOTED_DIRT) || state.is(Blocks.MUD)
@@ -372,6 +601,16 @@ public final class MaterialRuleGlslCompiler {
         helpers.append(");\n");
         helpers.append("uint getSoilKind(uint blk) {\n");
         helpers.append("    return BLOCK_SOIL_KIND[min(blk, ").append(count - 1).append("u)];\n");
+        helpers.append("}\n");
+
+        helpers.append("const uint BLOCK_DISK_CLASS[").append(count).append("] = uint[](");
+        for (int i = 0; i < blockPalette.size(); i++) {
+            if (i > 0) helpers.append(", ");
+            helpers.append(DeterministicFeatureCompiler.classifyDiskBlockClass(blockPalette.get(i))).append("u");
+        }
+        helpers.append(");\n");
+        helpers.append("uint getBlockDiskClass(uint blk) {\n");
+        helpers.append("    return BLOCK_DISK_CLASS[min(blk, ").append(count - 1).append("u)];\n");
         helpers.append("}\n");
     }
 
@@ -419,12 +658,12 @@ public final class MaterialRuleGlslCompiler {
         helpers.append("    float baseT = BIOME_BASE_TEMP[idx];\n");
         helpers.append("    uint cflags = BIOME_CLIMATE_FLAGS[idx];\n");
         helpers.append("    if ((cflags & 2u) != 0u) {\n");
-        helpers.append("        float d0 = evalNoiseStack(").append(frozenTempRef.firstOctaveIndex()).append(", ")
+        helpers.append("        float d0 = ").append(frozenTempRef.glslFuncName()).append("(").append(frozenTempRef.firstOctaveIndex()).append(", ")
                 .append(frozenTempRef.octaveCount()).append(", lx, 0.0, lz) * 7.0;\n");
-        helpers.append("        float d1 = evalNoiseStack(").append(biomeInfo02Ref.firstOctaveIndex()).append(", ")
+        helpers.append("        float d1 = ").append(biomeInfo02Ref.glslFuncName()).append("(").append(biomeInfo02Ref.firstOctaveIndex()).append(", ")
                 .append(biomeInfo02Ref.octaveCount()).append(", lx, 0.0, lz);\n");
         helpers.append("        if (d0 + d1 < 0.3) {\n");
-        helpers.append("            float d2 = evalNoiseStack(").append(biomeInfo009Ref.firstOctaveIndex()).append(", ")
+        helpers.append("            float d2 = ").append(biomeInfo009Ref.glslFuncName()).append("(").append(biomeInfo009Ref.firstOctaveIndex()).append(", ")
                 .append(biomeInfo009Ref.octaveCount()).append(", lx, 0.0, lz);\n");
         helpers.append("            if (d2 < 0.8) {\n");
         helpers.append("                baseT = 0.2;\n");
@@ -433,7 +672,7 @@ public final class MaterialRuleGlslCompiler {
         helpers.append("    }\n");
         helpers.append("    int snowBaseY = SEA_LEVEL + 17;\n");
         helpers.append("    if (wy > snowBaseY) {\n");
-        helpers.append("        float tn = evalNoiseStack(").append(tempNoiseRef.firstOctaveIndex()).append(", ")
+        helpers.append("        float tn = ").append(tempNoiseRef.glslFuncName()).append("(").append(tempNoiseRef.firstOctaveIndex()).append(", ")
                 .append(tempNoiseRef.octaveCount()).append(", lx, 0.0, lz) * 8.0;\n");
         helpers.append("        return baseT - (tn + float(wy - snowBaseY)) * 0.05 / 40.0;\n");
         helpers.append("    }\n");
@@ -448,6 +687,55 @@ public final class MaterialRuleGlslCompiler {
         helpers.append("    uint idx = min(biomeId, ").append(count - 1).append("u);\n");
         helpers.append("    if ((BIOME_CLIMATE_FLAGS[idx] & 1u) == 0u) return false;\n");
         helpers.append("    return getHeightAdjustedTemperature(lx, lz, biomeId, wy) < 0.15;\n");
+        helpers.append("}\n");
+    }
+
+    /**
+     * Compiles exact vanilla MC 26.4 {@code SurfaceExtensions.extendFrozenOcean} noises
+     * ({@code ICEBERG_SURFACE}, {@code ICEBERG_PILLAR}, {@code ICEBERG_PILLAR_ROOF}) so Frozen Oceans
+     * generate real seed-exact broad flat-topped vanilla icebergs at every detail level.
+     */
+    private void emitFrozenOceanExtensionHelpers(boolean enableIcebergs) {
+        boolean hasFrozenOcean = false;
+        if (enableIcebergs) {
+            for (Holder<Biome> holder : compiledBiomes.biomePalette()) {
+                String path = holder.unwrapKey().map(k -> k.identifier().getPath()).orElse("");
+                if ("frozen_ocean".equals(path) || "deep_frozen_ocean".equals(path)) {
+                    hasFrozenOcean = true;
+                    break;
+                }
+            }
+        }
+        if (!hasFrozenOcean) {
+            helpers.append("const bool HAS_FROZEN_OCEAN_EXT = false;\n");
+            helpers.append("const uint BLOCK_PACKED_ICE = 0u;\n");
+            helpers.append("float evalIcebergSurface(float lx, float lz) { return 0.0; }\n");
+            helpers.append("float evalIcebergPillar(float lx, float lz) { return 0.0; }\n");
+            helpers.append("float evalIcebergPillarRoof(float lx, float lz) { return 0.0; }\n");
+            return;
+        }
+
+        int packedIceId = internBlock(Blocks.PACKED_ICE.defaultBlockState());
+        NoiseLayerTable.NoiseStackRef surfRef = registerNoise(
+                "ext_berg_surface", randomState.getOrCreateNoise(Noises.ICEBERG_SURFACE), 1.0, 0.0);
+        NoiseLayerTable.NoiseStackRef pillarRef = registerNoise(
+                "ext_berg_pillar", randomState.getOrCreateNoise(Noises.ICEBERG_PILLAR), 1.28, 0.0);
+        NoiseLayerTable.NoiseStackRef roofRef = registerNoise(
+                "ext_berg_roof", randomState.getOrCreateNoise(Noises.ICEBERG_PILLAR_ROOF), 1.17, 0.0);
+
+        helpers.append("const bool HAS_FROZEN_OCEAN_EXT = true;\n");
+        helpers.append("const uint BLOCK_PACKED_ICE = ").append(packedIceId).append("u;\n");
+        helpers.append("float evalIcebergSurface(float lx, float lz) {\n");
+        helpers.append("    return ").append(surfRef.glslFuncName()).append("(").append(surfRef.firstOctaveIndex()).append(", ")
+                .append(surfRef.octaveCount()).append(", lx, 0.0, lz);\n");
+        helpers.append("}\n");
+        helpers.append("float evalIcebergPillar(float lx, float lz) {\n");
+        helpers.append("    return ").append(pillarRef.glslFuncName()).append("(").append(pillarRef.firstOctaveIndex()).append(", ")
+                .append(pillarRef.octaveCount()).append(", lx, 0.0, lz);\n");
+        helpers.append("}\n");
+        helpers.append("float evalIcebergPillarRoof(float lx, float lz) {\n");
+        helpers.append("    return ").append(roofRef.glslFuncName()).append("(").append(roofRef.firstOctaveIndex()).append(", ")
+                .append(roofRef.octaveCount()).append(", lx, 0.0, lz);\n");
         helpers.append("}\n");
     }
 
@@ -520,10 +808,38 @@ public final class MaterialRuleGlslCompiler {
             if (matchedIds.size() == palette.size()) {
                 return "true";
             }
+            if (matchedIds.size() == 1) {
+                return "(biomeId == " + matchedIds.get(0) + "u)";
+            }
+            // Pack biome IDs < 128 into a 128-bit uvec4 bitmask (2 bitwise ALU ops instead of long || chains!)
+            int[] mask = new int[4];
+            List<Integer> overflowIds = null;
+            boolean hasMaskBits = false;
+            for (int id : matchedIds) {
+                if (id < 128) {
+                    mask[id >>> 5] |= (1 << (id & 31));
+                    hasMaskBits = true;
+                } else {
+                    if (overflowIds == null) overflowIds = new ArrayList<>();
+                    overflowIds.add(id);
+                }
+            }
             StringBuilder sb = new StringBuilder("(");
-            for (int i = 0; i < matchedIds.size(); i++) {
-                if (i > 0) sb.append(" || ");
-                sb.append("biomeId == ").append(matchedIds.get(i)).append("u");
+            boolean needOr = false;
+            if (hasMaskBits) {
+                sb.append("matchBiomeMask(biomeId, uvec4(")
+                        .append(Integer.toUnsignedString(mask[0])).append("u, ")
+                        .append(Integer.toUnsignedString(mask[1])).append("u, ")
+                        .append(Integer.toUnsignedString(mask[2])).append("u, ")
+                        .append(Integer.toUnsignedString(mask[3])).append("u))");
+                needOr = true;
+            }
+            if (overflowIds != null) {
+                for (int id : overflowIds) {
+                    if (needOr) sb.append(" || ");
+                    sb.append("biomeId == ").append(id).append("u");
+                    needOr = true;
+                }
             }
             sb.append(")");
             return sb.toString();
@@ -570,8 +886,8 @@ public final class MaterialRuleGlslCompiler {
                     ntc.is3d() ? 1.0 : 0.0
             );
             String call = ntc.is3d()
-                    ? "evalNoiseStack(" + ref.firstOctaveIndex() + ", " + ref.octaveCount() + ", lx, float(wy), lz)"
-                    : "evalNoiseStack(" + ref.firstOctaveIndex() + ", " + ref.octaveCount() + ", lx, 0.0, lz)";
+                    ? ref.glslFuncName() + "(" + ref.firstOctaveIndex() + ", " + ref.octaveCount() + ", lx, float(wy), lz)"
+                    : ref.glslFuncName() + "(" + ref.firstOctaveIndex() + ", " + ref.octaveCount() + ", lx, 0.0, lz)";
             return "inRange(" + call + ", " + DensityGlslCompiler.fmtFloat((float) ntc.minThreshold())
                     + ", " + DensityGlslCompiler.fmtFloat((float) ntc.maxThreshold()) + ")";
         } else if (cond instanceof AbovePreliminarySurfaceCondition) {

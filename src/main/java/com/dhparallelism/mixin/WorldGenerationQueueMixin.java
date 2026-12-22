@@ -1,6 +1,8 @@
 package com.dhparallelism.mixin;
 
 import com.dhparallelism.DhParallelismMod;
+import com.dhparallelism.config.DhParallelismConfig;
+import com.dhparallelism.generator.DhCpuBackpressure;
 import com.dhparallelism.generator.GpuLodWorldGenerator;
 import com.dhparallelism.generator.WorldGeneratorManager;
 import com.dhparallelism.stats.GenerationMetrics;
@@ -46,6 +48,15 @@ public abstract class WorldGenerationQueueMixin {
     @Inject(method = "isGeneratorBusy", at = @At("HEAD"), cancellable = true)
     private void dhParallelism$allowDeepGpuQueue(CallbackInfoReturnable<Boolean> cir) {
         if (this.generator instanceof GpuLodWorldGenerator gpuGen && gpuGen.isGpuActive()) {
+            WorldGeneratorManager manager = DhParallelismMod.getManager();
+            DhParallelismConfig cfg = manager != null ? manager.getConfig() : null;
+
+            // Pause pulling new generation tasks whenever DH's downstream CPU meshing/SQLite pools are backed up
+            if (cfg != null && DhCpuBackpressure.isBacklogged(cfg)) {
+                cir.setReturnValue(true);
+                return;
+            }
+
             if (gpuGen.isParityChunkModeActive()) {
                 int detail0InFlight = 0;
                 for (Long pos : this.inProgressGenTasksByLodPos.keySet()) {
@@ -59,8 +70,9 @@ public abstract class WorldGenerationQueueMixin {
                     return;
                 }
             }
-            // Keep 3 full 16-section batches in flight for distant GPU surface passes
-            cir.setReturnValue(this.inProgressGenTasksByLodPos.size() >= 48);
+
+            int maxInFlight = cfg != null ? cfg.getMaxInFlightDhTasks() : 16;
+            cir.setReturnValue(this.inProgressGenTasksByLodPos.size() >= maxInFlight);
         }
     }
 

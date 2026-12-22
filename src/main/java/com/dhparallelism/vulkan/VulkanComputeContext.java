@@ -14,6 +14,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.locks.ReentrantLock;
 
+import static org.lwjgl.vulkan.EXTGlobalPriority.VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME;
+import static org.lwjgl.vulkan.EXTGlobalPriority.VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT;
+import static org.lwjgl.vulkan.EXTGlobalPriority.VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT;
+import static org.lwjgl.vulkan.KHRGlobalPriority.VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
+import static org.lwjgl.vulkan.KHRGlobalPriority.VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+import static org.lwjgl.vulkan.KHRGlobalPriority.VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
 import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.vulkan.VK11.VK_API_VERSION_1_1;
 
@@ -24,6 +30,7 @@ import static org.lwjgl.vulkan.VK11.VK_API_VERSION_1_1;
 public final class VulkanComputeContext implements AutoCloseable {
     private static final int VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR = 0x00000001;
     private static final String KHR_PORTABILITY_ENUMERATION = "VK_KHR_portability_enumeration";
+    private static final String KHR_PORTABILITY_SUBSET = "VK_KHR_portability_subset";
 
     private final VkInstance instance;
     private final VkPhysicalDevice physicalDevice;
@@ -32,6 +39,7 @@ public final class VulkanComputeContext implements AutoCloseable {
     private final int computeQueueFamilyIndex;
     private final String deviceName;
     private final int deviceType;
+    private final boolean lowGlobalPriorityEnabled;
     private final VkPhysicalDeviceMemoryProperties memoryProperties;
     private final long pipelineCache;
     private final ReentrantLock queueSubmitLock = new ReentrantLock();
@@ -45,6 +53,7 @@ public final class VulkanComputeContext implements AutoCloseable {
             int computeQueueFamilyIndex,
             String deviceName,
             int deviceType,
+            boolean lowGlobalPriorityEnabled,
             VkPhysicalDeviceMemoryProperties memoryProperties,
             long pipelineCache
     ) {
@@ -55,6 +64,7 @@ public final class VulkanComputeContext implements AutoCloseable {
         this.computeQueueFamilyIndex = computeQueueFamilyIndex;
         this.deviceName = deviceName;
         this.deviceType = deviceType;
+        this.lowGlobalPriorityEnabled = lowGlobalPriorityEnabled;
         this.memoryProperties = memoryProperties;
         this.pipelineCache = pipelineCache;
     }
@@ -66,9 +76,9 @@ public final class VulkanComputeContext implements AutoCloseable {
             VkApplicationInfo appInfo = VkApplicationInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_APPLICATION_INFO)
                     .pApplicationName(stack.UTF8("DH Parallelism"))
-                    .applicationVersion(VK_MAKE_VERSION(2, 0, 0))
+                    .applicationVersion(VK_MAKE_VERSION(2, 3, 0))
                     .pEngineName(stack.UTF8("DH Parallelism Compute"))
-                    .engineVersion(VK_MAKE_VERSION(2, 0, 0))
+                    .engineVersion(VK_MAKE_VERSION(2, 3, 0))
                     .apiVersion(VK_API_VERSION_1_1);
 
             VkInstanceCreateInfo createInfo = VkInstanceCreateInfo.calloc(stack)
@@ -135,18 +145,79 @@ public final class VulkanComputeContext implements AutoCloseable {
                     throw new IllegalStateException("No Vulkan physical device with a compute queue family found");
                 }
 
-                VkDeviceQueueCreateInfo.Buffer queueCreateInfo = VkDeviceQueueCreateInfo.calloc(1, stack)
-                        .sType(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
-                        .queueFamilyIndex(chosenQueueFamily)
-                        .pQueuePriorities(stack.floats(1.0f));
+                boolean hasKhrGlobalPrio = supportsDeviceExtension(chosenDevice, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+                boolean hasExtGlobalPrio = !hasKhrGlobalPrio
+                        && supportsDeviceExtension(chosenDevice, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
+                boolean hasPortabilitySubset = supportsDeviceExtension(chosenDevice, KHR_PORTABILITY_SUBSET);
 
-                VkDeviceCreateInfo deviceCreateInfo = VkDeviceCreateInfo.calloc(stack)
-                        .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
-                        .pQueueCreateInfos(queueCreateInfo);
+                VkDevice device = null;
+                boolean lowGlobalPriorityEnabled = false;
 
-                PointerBuffer pDevice = stack.mallocPointer(1);
-                checkVk(vkCreateDevice(chosenDevice, deviceCreateInfo, null, pDevice), "vkCreateDevice");
-                VkDevice device = new VkDevice(pDevice.get(0), chosenDevice, deviceCreateInfo);
+                // Request LOW global queue priority so background compute dispatches never starve Minecraft's render frames
+                if (hasKhrGlobalPrio || hasExtGlobalPrio) {
+                    try (MemoryStack devStack = MemoryStack.stackPush()) {
+                        VkDeviceQueueGlobalPriorityCreateInfoKHR prioInfo = VkDeviceQueueGlobalPriorityCreateInfoKHR.calloc(devStack)
+                                .sType(hasKhrGlobalPrio
+                                        ? VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR
+                                        : VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT)
+                                .globalPriority(hasKhrGlobalPrio
+                                        ? VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR
+                                        : VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT);
+
+                        VkDeviceQueueCreateInfo.Buffer queueCreateInfo = VkDeviceQueueCreateInfo.calloc(1, devStack)
+                                .sType(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
+                                .pNext(prioInfo.address())
+                                .queueFamilyIndex(chosenQueueFamily)
+                                .pQueuePriorities(devStack.floats(0.25f));
+
+                        int extCount = 1 + (hasPortabilitySubset ? 1 : 0);
+                        PointerBuffer devExts = devStack.mallocPointer(extCount);
+                        int ei = 0;
+                        devExts.put(ei++, devStack.UTF8(hasKhrGlobalPrio
+                                ? VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
+                                : VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME));
+                        if (hasPortabilitySubset) {
+                            devExts.put(ei++, devStack.UTF8(KHR_PORTABILITY_SUBSET));
+                        }
+
+                        VkDeviceCreateInfo deviceCreateInfo = VkDeviceCreateInfo.calloc(devStack)
+                                .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
+                                .pQueueCreateInfos(queueCreateInfo)
+                                .ppEnabledExtensionNames(devExts);
+
+                        PointerBuffer pDevice = devStack.mallocPointer(1);
+                        int res = vkCreateDevice(chosenDevice, deviceCreateInfo, null, pDevice);
+                        if (res == VK_SUCCESS) {
+                            device = new VkDevice(pDevice.get(0), chosenDevice, deviceCreateInfo);
+                            lowGlobalPriorityEnabled = true;
+                        } else {
+                            DhParallelismMod.LOGGER.debug(
+                                    "VK low global queue priority not permitted (VkResult={}); falling back to standard queue priority",
+                                    res);
+                        }
+                    }
+                }
+
+                if (device == null) {
+                    VkDeviceQueueCreateInfo.Buffer queueCreateInfo = VkDeviceQueueCreateInfo.calloc(1, stack)
+                            .sType(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
+                            .queueFamilyIndex(chosenQueueFamily)
+                            .pQueuePriorities(stack.floats(0.25f));
+
+                    VkDeviceCreateInfo deviceCreateInfo = VkDeviceCreateInfo.calloc(stack)
+                            .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
+                            .pQueueCreateInfos(queueCreateInfo);
+
+                    if (hasPortabilitySubset) {
+                        PointerBuffer devExts = stack.mallocPointer(1);
+                        devExts.put(0, stack.UTF8(KHR_PORTABILITY_SUBSET));
+                        deviceCreateInfo.ppEnabledExtensionNames(devExts);
+                    }
+
+                    PointerBuffer pDevice = stack.mallocPointer(1);
+                    checkVk(vkCreateDevice(chosenDevice, deviceCreateInfo, null, pDevice), "vkCreateDevice");
+                    device = new VkDevice(pDevice.get(0), chosenDevice, deviceCreateInfo);
+                }
 
                 PointerBuffer pQueue = stack.mallocPointer(1);
                 vkGetDeviceQueue(device, chosenQueueFamily, 0, pQueue);
@@ -157,16 +228,44 @@ public final class VulkanComputeContext implements AutoCloseable {
 
                 long pipelineCache = createPipelineCache(device);
 
-                DhParallelismMod.LOGGER.info("Selected Vulkan compute GPU: {} ({}) on queue family {}",
-                        chosenName, deviceTypeName(chosenType), chosenQueueFamily);
+                DhParallelismMod.LOGGER.info(
+                        "Selected Vulkan compute GPU: {} ({}) on queue family {} [lowGlobalPriority={}]",
+                        chosenName, deviceTypeName(chosenType), chosenQueueFamily, lowGlobalPriorityEnabled);
 
                 return new VulkanComputeContext(
                         instance, chosenDevice, device, computeQueue,
-                        chosenQueueFamily, chosenName, chosenType, memProps, pipelineCache
+                        chosenQueueFamily, chosenName, chosenType, lowGlobalPriorityEnabled, memProps, pipelineCache
                 );
             } catch (Throwable t) {
                 vkDestroyInstance(instance, null);
                 throw t;
+            }
+        }
+    }
+
+    private static boolean supportsDeviceExtension(VkPhysicalDevice device, String extName) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer count = stack.mallocInt(1);
+            if (vkEnumerateDeviceExtensionProperties(device, (ByteBuffer) null, count, null) != VK_SUCCESS) {
+                return false;
+            }
+            int n = count.get(0);
+            if (n == 0) {
+                return false;
+            }
+            VkExtensionProperties.Buffer props = VkExtensionProperties.calloc(n);
+            try {
+                if (vkEnumerateDeviceExtensionProperties(device, (ByteBuffer) null, count, props) != VK_SUCCESS) {
+                    return false;
+                }
+                for (int i = 0; i < n; i++) {
+                    if (extName.equals(props.get(i).extensionNameString())) {
+                        return true;
+                    }
+                }
+                return false;
+            } finally {
+                props.free();
             }
         }
     }
@@ -177,19 +276,24 @@ public final class VulkanComputeContext implements AutoCloseable {
             if (vkEnumerateInstanceExtensionProperties((ByteBuffer) null, count, null) != VK_SUCCESS) {
                 return false;
             }
-            if (count.get(0) == 0) {
+            int n = count.get(0);
+            if (n == 0) {
                 return false;
             }
-            VkExtensionProperties.Buffer props = VkExtensionProperties.calloc(count.get(0), stack);
-            if (vkEnumerateInstanceExtensionProperties((ByteBuffer) null, count, props) != VK_SUCCESS) {
-                return false;
-            }
-            for (int i = 0; i < count.get(0); i++) {
-                if (extName.equals(props.get(i).extensionNameString())) {
-                    return true;
+            VkExtensionProperties.Buffer props = VkExtensionProperties.calloc(n);
+            try {
+                if (vkEnumerateInstanceExtensionProperties((ByteBuffer) null, count, props) != VK_SUCCESS) {
+                    return false;
                 }
+                for (int i = 0; i < n; i++) {
+                    if (extName.equals(props.get(i).extensionNameString())) {
+                        return true;
+                    }
+                }
+                return false;
+            } finally {
+                props.free();
             }
-            return false;
         }
     }
 
@@ -260,6 +364,10 @@ public final class VulkanComputeContext implements AutoCloseable {
 
     public int getDeviceType() {
         return deviceType;
+    }
+
+    public boolean isLowGlobalPriorityEnabled() {
+        return lowGlobalPriorityEnabled;
     }
 
     public long getPipelineCache() {
@@ -429,21 +537,12 @@ public final class VulkanComputeContext implements AutoCloseable {
         }
     }
 
-    public BufferAllocation createDeviceLocalBufferFromInts(int[] data, int usage) {
-        long sizeBytes = Math.max(16L, (long) data.length * Integer.BYTES);
-        try (BufferAllocation staging = createHostBuffer(sizeBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false)) {
-            if (data.length > 0) {
-                staging.asIntBuffer().put(0, data, 0, data.length);
-            }
-            return uploadFromStaging(staging, sizeBytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        }
-    }
-
-    private BufferAllocation uploadFromStaging(BufferAllocation staging, long sizeBytes, int usage) {
+    public BufferAllocation createDeviceLocalBuffer(long sizeBytes, int usage) {
+        long allocSize = Math.max(16L, sizeBytes);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO)
-                    .size(sizeBytes)
+                    .size(allocSize)
                     .usage(usage)
                     .sharingMode(VK_SHARING_MODE_EXCLUSIVE);
 
@@ -470,8 +569,55 @@ public final class VulkanComputeContext implements AutoCloseable {
             long memory = pMemory.get(0);
 
             checkVk(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory(deviceLocal)");
+            return new BufferAllocation(device, buffer, memory, allocSize, MemoryUtil.NULL);
+        }
+    }
 
-            // One-shot transfer command buffer
+    public BufferAllocation createDeviceLocalBufferFromInts(int[] data, int usage) {
+        return createDeviceLocalBuffersFromInts(new int[][]{data}, usage)[0];
+    }
+
+    /**
+     * Uploads multiple static {@code int[]} lookup tables into separate {@code DEVICE_LOCAL} VRAM
+     * buffers using a single staging buffer, single transient command pool/buffer, and single fence.
+     */
+    public BufferAllocation[] createDeviceLocalBuffersFromInts(int[][] datasets, int usage) {
+        int count = datasets.length;
+        long[] sizes = new long[count];
+        long[] stagingOffsets = new long[count];
+        long totalBytes = 0L;
+        for (int i = 0; i < count; i++) {
+            long sz = Math.max(16L, (long) datasets[i].length * Integer.BYTES);
+            sizes[i] = sz;
+            stagingOffsets[i] = totalBytes;
+            // Align each staging region to 16 bytes
+            totalBytes += (sz + 15L) & ~15L;
+        }
+
+        BufferAllocation[] dsts = new BufferAllocation[count];
+        try (BufferAllocation staging = createHostBuffer(totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false)) {
+            IntBuffer stagingInts = staging.asIntBuffer();
+            for (int i = 0; i < count; i++) {
+                int[] data = datasets[i];
+                if (data.length > 0) {
+                    stagingInts.put((int) (stagingOffsets[i] / Integer.BYTES), data, 0, data.length);
+                }
+                dsts[i] = createDeviceLocalBuffer(sizes[i], usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            }
+            copyBuffersOneShot(staging.buffer(), dsts, stagingOffsets, sizes);
+            return dsts;
+        } catch (Throwable t) {
+            for (BufferAllocation dst : dsts) {
+                if (dst != null) {
+                    dst.close();
+                }
+            }
+            throw t;
+        }
+    }
+
+    private void copyBuffersOneShot(long srcBuffer, BufferAllocation[] dstBuffers, long[] srcOffsets, long[] sizes) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
             VkCommandPoolCreateInfo poolInfo = VkCommandPoolCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
                     .flags(VK_COMMAND_POOL_CREATE_TRANSIENT_BIT)
@@ -495,11 +641,14 @@ public final class VulkanComputeContext implements AutoCloseable {
                         .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
                 checkVk(vkBeginCommandBuffer(cmd, beginInfo), "vkBeginCommandBuffer(transfer)");
 
-                VkBufferCopy.Buffer copyRegion = VkBufferCopy.calloc(1, stack)
-                        .srcOffset(0)
-                        .dstOffset(0)
-                        .size(sizeBytes);
-                vkCmdCopyBuffer(cmd, staging.buffer(), buffer, copyRegion);
+                VkBufferCopy.Buffer copyRegion = VkBufferCopy.calloc(1, stack);
+                for (int i = 0; i < dstBuffers.length; i++) {
+                    copyRegion.get(0)
+                            .srcOffset(srcOffsets[i])
+                            .dstOffset(0)
+                            .size(sizes[i]);
+                    vkCmdCopyBuffer(cmd, srcBuffer, dstBuffers[i].buffer(), copyRegion);
+                }
                 checkVk(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(transfer)");
 
                 VkFenceCreateInfo fenceInfo = VkFenceCreateInfo.calloc(stack)
@@ -519,8 +668,6 @@ public final class VulkanComputeContext implements AutoCloseable {
             } finally {
                 vkDestroyCommandPool(device, cmdPool, null);
             }
-
-            return new BufferAllocation(device, buffer, memory, sizeBytes, MemoryUtil.NULL);
         }
     }
 

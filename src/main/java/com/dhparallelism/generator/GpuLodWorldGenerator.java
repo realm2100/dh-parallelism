@@ -77,13 +77,37 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
     private final LinkedBlockingQueue<PendingRequest> pendingQueue = new LinkedBlockingQueue<>();
     private final ExecutorService batchWorkers;
     private final ExecutorService unpackWorkers;
+    private final Object throttledDispatchLock = new Object();
     private final ThreadLocal<int[]> pairIdCacheScratch;
     private final ThreadLocal<ArrayList<DhApiTerrainDataPoint>> fallbackColScratch;
 
     private volatile DhWorldGenerator chunkDelegate;
     private volatile boolean closed = false;
-    private volatile long lastDhEstimatedRemaining = 0L;
-    private volatile long lastDhQueuedChunks = 0L;
+    private volatile DhQueueSnapshot lastDhQueueSnapshot = DhQueueSnapshot.EMPTY;
+
+    public record DhQueueSnapshot(long estimatedRemaining, long queuedChunks, long doneAtSnapshot) {
+        public static final DhQueueSnapshot EMPTY = new DhQueueSnapshot(0L, 0L, 0L);
+
+        public long totalRemainingAtSnapshot() {
+            return estimatedRemaining + queuedChunks;
+        }
+
+        /**
+         * Stable target total that accounts for chunks already generated since DH's ~1s snapshot,
+         * preventing the denominator from inflating mid-second and snapping back down.
+         */
+        public long targetTotal(long currentDone) {
+            long snapRem = estimatedRemaining + queuedChunks;
+            if (snapRem <= 0L) {
+                return currentDone;
+            }
+            return Math.max(currentDone, doneAtSnapshot + snapRem);
+        }
+
+        public long liveRemaining(long currentDone) {
+            return Math.max(0L, targetTotal(currentDone) - currentDone);
+        }
+    }
 
     private record PendingRequest(
             int originBlockX,
@@ -175,17 +199,20 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
             MemoryUtil.memFree(spirv);
         }
 
-        // Launch 2 dedicated GPU batcher loops (overlapping Vulkan compute & readback) + parallel CPU unpack pool
+        // Launch 2 dedicated low-priority GPU batcher loops (serialized when throttled, overlapping in UNLIMITED)
+        // + capped low-priority CPU unpack pool so Minecraft's render & chunk-meshing threads never starve
         int batchWorkerCount = Math.min(2, config.computeSlots);
-        int unpackThreadCount = Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
+        int unpackThreadCount = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 3));
         this.batchWorkers = Executors.newFixedThreadPool(batchWorkerCount, r -> {
             Thread t = new Thread(r, "DH-Parallelism-GPU-" + THREAD_COUNTER.incrementAndGet());
             t.setDaemon(true);
+            t.setPriority(Thread.MIN_PRIORITY);
             return t;
         });
         this.unpackWorkers = Executors.newFixedThreadPool(unpackThreadCount, r -> {
             Thread t = new Thread(r, "DH-Parallelism-Unpack-" + THREAD_COUNTER.incrementAndGet());
             t.setDaemon(true);
+            t.setPriority(Thread.MIN_PRIORITY);
             return t;
         });
 
@@ -339,9 +366,10 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
                 batch.add(first);
                 int targetWidth = first.widthCols();
 
-                // Micro-batch up to MAX_BATCH_TILES concurrent requests (short 1.5ms coalesce window)
+                // Micro-batch up to the active throttle slice cap (short 1.5ms coalesce window)
+                int maxTilesNow = Math.max(1, Math.min(MAX_BATCH_TILES, config.getThrottleMaxBatchTiles()));
                 long deadline = System.nanoTime() + BATCH_COALESCE_NANOS;
-                while (!closed && batch.size() < MAX_BATCH_TILES) {
+                while (!closed && batch.size() < maxTilesNow) {
                     PendingRequest next = pendingQueue.peek();
                     if (next == null) {
                         long rem = deadline - System.nanoTime();
@@ -400,6 +428,17 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
     }
 
     private void executeBatch(List<PendingRequest> batch, int widthCols) {
+        if (config.isGpuThrottled()) {
+            synchronized (throttledDispatchLock) {
+                long gpuNanos = executeBatchCore(batch, widthCols);
+                paceAfterDispatch(gpuNanos, batch.size());
+            }
+        } else {
+            executeBatchCore(batch, widthCols);
+        }
+    }
+
+    private long executeBatchCore(List<PendingRequest> batch, int widthCols) {
         int tileCount = batch.size();
         int intsPerTile = widthCols * widthCols * pipeline.getIntsPerColumn();
 
@@ -464,6 +503,37 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
         for (PendingRequest req : batch) {
             metrics.recordSection(req.widthCols(), req.detailLevel(), perTileGpuNanos, 0L);
         }
+        return gpuNanos;
+    }
+
+    /**
+     * Enforces both the configured GPU duty-cycle ceiling and Distant Horizons CPU-queue backpressure
+     * so background LOD generation never causes FPS drops or pegs the CPU via DH's meshing/SQLite pools.
+     */
+    private void paceAfterDispatch(long gpuNanos, int tileCount) {
+        if (closed) {
+            return;
+        }
+        int duty = config.getThrottleDutyCyclePercent();
+        if (duty >= 100) {
+            return;
+        }
+        long dutyCooldownNanos = (gpuNanos * (100L - duty)) / Math.max(1L, duty);
+        int maxTiles = Math.max(1, config.getThrottleMaxBatchTiles());
+        // Scale fixed cooldown by batch fill ratio so tiny 1-tile bursts are never over-penalized
+        long minCooldownNanos = (config.getThrottleMinCooldownMs() * 1_000_000L * Math.min(tileCount, maxTiles)) / maxTiles;
+        long cpuBackpressureNanos = DhCpuBackpressure.getAdaptivePauseMs(config) * 1_000_000L;
+        long sleepNanos = Math.min(20_000_000L, Math.max(Math.max(dutyCooldownNanos, minCooldownNanos), cpuBackpressureNanos));
+        if (sleepNanos <= 0L) {
+            return;
+        }
+        long millis = sleepNanos / 1_000_000L;
+        int nanos = (int) (sleepNanos % 1_000_000L);
+        try {
+            Thread.sleep(millis, nanos);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static long gpuNanosPlaceholder(long v) {
@@ -524,63 +594,68 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
         int[] pairCache = pairIdCacheScratch.get();
         Arrays.fill(pairCache, -1);
 
-        int colCount = FullDataSourceV2.WIDTH * FullDataSourceV2.WIDTH; // 4096
-        for (int colIdx = 0; colIdx < colCount; colIdx++) {
-            if ((colIdx & 255) == 0 && closed) {
+        int width = FullDataSourceV2.WIDTH; // 64
+        for (int relZ = 0; relZ < width; relZ++) {
+            if ((relZ & 3) == 0 && closed) {
                 return;
             }
-            int base = tileIntOffset + colIdx * intsPerCol;
-            int runCount = output.get(base);
-            if (runCount <= 0) {
-                continue;
-            }
-            if (runCount > maxRuns) {
-                runCount = maxRuns;
-            }
-
-            LongArrayList col = dataPoints[colIdx];
-            if (col == null) {
-                col = new LongArrayList(runCount);
-                dataPoints[colIdx] = col;
-            } else {
-                col.clear();
-            }
-
-            for (int r = 0; r < runCount; r++) {
-                int w0 = output.get(base + 1 + r * 2);
-                int w1 = output.get(base + 2 + r * 2);
-
-                int botRel = w0 & 0xFFF;
-                int topRel = (w0 >>> 12) & 0xFFF;
-                int height = topRel - botRel;
-                int skyLight = (w0 >>> 24) & 0xF;
-                int blkLight = (w0 >>> 28) & 0xF;
-
-                int blockId = w1 & 0xFFFF;
-                int biomeId = (w1 >>> 16) & 0xFFFF;
-                if (blockId >= blockPaletteSize) blockId = 0;
-                if (biomeId >= biomePaletteSize) biomeId = 0;
-
-                int pairKey = blockId * biomePaletteSize + biomeId;
-                int dhId = pairCache[pairKey];
-                if (dhId < 0) {
-                    dhId = mapping.addIfNotPresentAndGetId(
-                            internalBiomeWrappers[biomeId], internalBlockWrappers[blockId]);
-                    pairCache[pairKey] = dhId;
+            int gpuRowBase = relZ * width;
+            for (int relX = 0; relX < width; relX++) {
+                // GPU writes coalesced (colZ * width + colX); DH FullDataSourceV2 indexes (colX * width + colZ)
+                int base = tileIntOffset + (gpuRowBase + relX) * intsPerCol;
+                int runCount = output.get(base);
+                if (runCount <= 0) {
+                    continue;
+                }
+                if (runCount > maxRuns) {
+                    runCount = maxRuns;
                 }
 
-                // Exact FullDataPointUtil.encode layout:
-                // bits 0..30: id, bits 32..43: height, bits 44..55: bottomRelY, bits 56..59: skyLight, bits 60..63: blockLight
-                long packed = (dhId & 0x7FFFFFFFL)
-                        | ((height & 0xFFFL) << 32)
-                        | ((botRel & 0xFFFL) << 44)
-                        | ((skyLight & 0xFL) << 56)
-                        | ((blkLight & 0xFL) << 60);
-                col.add(packed);
-            }
+                int colIdx = relX * width + relZ;
+                LongArrayList col = dataPoints[colIdx];
+                if (col == null) {
+                    col = new LongArrayList(runCount);
+                    dataPoints[colIdx] = col;
+                } else {
+                    col.clear();
+                }
 
-            genSteps.set(colIdx, stepByte);
-            compModes.set(colIdx, compByte);
+                for (int r = 0; r < runCount; r++) {
+                    int w0 = output.get(base + 1 + r * 2);
+                    int w1 = output.get(base + 2 + r * 2);
+
+                    int botRel = w0 & 0xFFF;
+                    int topRel = (w0 >>> 12) & 0xFFF;
+                    int height = topRel - botRel;
+                    int skyLight = (w0 >>> 24) & 0xF;
+                    int blkLight = (w0 >>> 28) & 0xF;
+
+                    int blockId = w1 & 0xFFFF;
+                    int biomeId = (w1 >>> 16) & 0xFFFF;
+                    if (blockId >= blockPaletteSize) blockId = 0;
+                    if (biomeId >= biomePaletteSize) biomeId = 0;
+
+                    int pairKey = blockId * biomePaletteSize + biomeId;
+                    int dhId = pairCache[pairKey];
+                    if (dhId < 0) {
+                        dhId = mapping.addIfNotPresentAndGetId(
+                                internalBiomeWrappers[biomeId], internalBlockWrappers[blockId]);
+                        pairCache[pairKey] = dhId;
+                    }
+
+                    // Exact FullDataPointUtil.encode layout:
+                    // bits 0..30: id, bits 32..43: height, bits 44..55: bottomRelY, bits 56..59: skyLight, bits 60..63: blockLight
+                    long packed = (dhId & 0x7FFFFFFFL)
+                            | ((height & 0xFFFL) << 32)
+                            | ((botRel & 0xFFFL) << 44)
+                            | ((skyLight & 0xFL) << 56)
+                            | ((blkLight & 0xFL) << 60);
+                    col.add(packed);
+                }
+
+                genSteps.set(colIdx, stepByte);
+                compModes.set(colIdx, compByte);
+            }
         }
 
         full.isEmpty = false;
@@ -599,10 +674,10 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
         int biomePaletteSize = apiBiomeWrappers.length;
         ArrayList<DhApiTerrainDataPoint> colList = fallbackColScratch.get();
 
-        for (int relX = 0; relX < widthCols; relX++) {
-            int rowBase = relX * widthCols;
-            for (int relZ = 0; relZ < widthCols; relZ++) {
-                int base = tileIntOffset + (rowBase + relZ) * intsPerCol;
+        for (int relZ = 0; relZ < widthCols; relZ++) {
+            int rowBase = relZ * widthCols;
+            for (int relX = 0; relX < widthCols; relX++) {
+                int base = tileIntOffset + (rowBase + relX) * intsPerCol;
                 int runCount = output.get(base);
                 if (runCount <= 0) {
                     continue;
@@ -641,7 +716,8 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
         return 1
                 | (config.enableProceduralTrees ? 2 : 0)
                 | (config.enableSnowAndIce ? 4 : 0)
-                | (config.enableProceduralIceFeatures ? 8 : 0);
+                | (config.enableProceduralIceFeatures ? 8 : 0)
+                | (config.enableSurfaceFoliage ? 16 : 0);
     }
 
     private void writeBatchParams(IntBuffer params, List<PendingRequest> batch, int widthCols) {
@@ -771,16 +847,22 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
     }
 
     public void updateDhQueueSnapshot(long estimatedRemaining, long queuedChunks) {
-        this.lastDhEstimatedRemaining = Math.max(0L, estimatedRemaining);
-        this.lastDhQueuedChunks = Math.max(0L, queuedChunks);
+        long est = Math.max(0L, estimatedRemaining);
+        long queued = Math.max(0L, queuedChunks);
+        long doneNow = metrics.getTotalChunksEquivalent();
+        this.lastDhQueueSnapshot = new DhQueueSnapshot(est, queued, doneNow);
+    }
+
+    public DhQueueSnapshot getLastDhQueueSnapshot() {
+        return lastDhQueueSnapshot;
     }
 
     public long getLastDhEstimatedRemaining() {
-        return lastDhEstimatedRemaining;
+        return lastDhQueueSnapshot.estimatedRemaining();
     }
 
     public long getLastDhQueuedChunks() {
-        return lastDhQueuedChunks;
+        return lastDhQueueSnapshot.queuedChunks();
     }
 
     /**
@@ -792,7 +874,27 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
         if (closed || !config.enabled || targets == null || targets.isEmpty()) {
             return;
         }
-        int tileCount = Math.min(targets.size(), MAX_BATCH_TILES);
+        int sliceCap = Math.max(1, Math.min(MAX_BATCH_TILES, config.getThrottleMaxBatchTiles()));
+        int total = Math.min(targets.size(), MAX_BATCH_TILES);
+        for (int start = 0; start < total; start += sliceCap) {
+            if (closed || !config.enabled) {
+                return;
+            }
+            int end = Math.min(total, start + sliceCap);
+            List<FullDataSourceV2> slice = (start == 0 && end == targets.size()) ? targets : targets.subList(start, end);
+            if (config.isGpuThrottled()) {
+                synchronized (throttledDispatchLock) {
+                    long gpuNanos = executeStandaloneSlice(slice, dataDetailLevel);
+                    paceAfterDispatch(gpuNanos, slice.size());
+                }
+            } else {
+                executeStandaloneSlice(slice, dataDetailLevel);
+            }
+        }
+    }
+
+    private long executeStandaloneSlice(List<FullDataSourceV2> targets, byte dataDetailLevel) {
+        int tileCount = targets.size();
         int blockStep = 1 << dataDetailLevel;
         int intsPerTile = FullDataSourceV2.WIDTH * FullDataSourceV2.WIDTH * pipeline.getIntsPerColumn();
         int octCount = Math.max(1, compiledShader.noiseTable().getOctaveCount());
@@ -833,8 +935,9 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
                         } else {
                             unpackViaApi(output, t * intsPerTile, FullDataSourceV2.WIDTH, full, step);
                         }
-                        full.applyToParent = Boolean.TRUE;
-                        full.applyToChildren = Boolean.FALSE;
+                        byte sectionDetail = DhSectionPos.getDetailLevel(full.getPos());
+                        full.applyToParent = sectionDetail < 14;
+                        full.applyToChildren = sectionDetail > DhSectionPos.SECTION_MINIMUM_DETAIL_LEVEL;
                     }
                 }
         );
@@ -843,6 +946,7 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
         for (int t = 0; t < tileCount; t++) {
             metrics.recordSection(FullDataSourceV2.WIDTH, dataDetailLevel, perTileGpuNanos, 0L);
         }
+        return gpuNanos;
     }
 
     public GenerationMetrics getMetrics() {

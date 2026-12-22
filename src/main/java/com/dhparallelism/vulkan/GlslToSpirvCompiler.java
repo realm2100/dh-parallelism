@@ -11,30 +11,76 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Compiles GLSL 450 compute shaders to SPIR-V bytecode at runtime using LWJGL's bundled Shaderc,
- * with a transparent SHA-256 on-disk SPIR-V cache so repeat world loads initialize in milliseconds.
+ * with both an in-memory cache and a transparent SHA-256 on-disk SPIR-V cache so repeat world loads
+ * initialize in milliseconds.
  */
 public final class GlslToSpirvCompiler {
     private static final String CACHE_DIR_NAME = "dh-parallelism-cache";
+    private static final ConcurrentHashMap<String, byte[]> MEMORY_CACHE = new ConcurrentHashMap<>();
+
+    public enum OptLevel {
+        ZERO(Shaderc.shaderc_optimization_level_zero, "o0"),
+        SIZE(Shaderc.shaderc_optimization_level_size, "os"),
+        PERFORMANCE(Shaderc.shaderc_optimization_level_performance, "opt");
+
+        final int shadercLevel;
+        final String tag;
+
+        OptLevel(int shadercLevel, String tag) {
+            this.shadercLevel = shadercLevel;
+            this.tag = tag;
+        }
+    }
 
     private GlslToSpirvCompiler() {}
 
     public static ByteBuffer compileComputeShader(String glslSource, String debugName) {
-        String hash = sha256Hex(glslSource);
-        ByteBuffer cached = tryReadCache(hash);
+        return compileComputeShader(glslSource, debugName, OptLevel.ZERO);
+    }
+
+    public static ByteBuffer compileComputeShader(String glslSource, String debugName, boolean optimize) {
+        return compileComputeShader(glslSource, debugName, optimize ? OptLevel.PERFORMANCE : OptLevel.ZERO);
+    }
+
+    public static ByteBuffer compileComputeShader(String glslSource, String debugName, OptLevel optLevel) {
+        String cacheKey = "comp_" + optLevel.tag + "_" + sha256Hex(glslSource);
+        byte[] memHit = MEMORY_CACHE.get(cacheKey);
+        if (memHit != null) {
+            ByteBuffer buf = MemoryUtil.memAlloc(memHit.length);
+            buf.put(memHit).flip();
+            return buf;
+        }
+
+        ByteBuffer cached = tryReadCache(cacheKey);
         if (cached != null) {
+            cacheInMemory(cacheKey, cached);
             DhParallelismMod.LOGGER.info("Loaded cached SPIR-V shader for {} ({} bytes)", debugName, cached.remaining());
             return cached;
         }
 
-        ByteBuffer compiled = compileUncached(glslSource, debugName);
-        tryWriteCache(hash, compiled);
+        ByteBuffer compiled = compileUncached(glslSource, debugName, optLevel);
+        cacheInMemory(cacheKey, compiled);
+        tryWriteCache(cacheKey, compiled);
         return compiled;
     }
 
+    private static void cacheInMemory(String key, ByteBuffer spirv) {
+        byte[] bytes = new byte[spirv.remaining()];
+        int pos = spirv.position();
+        spirv.get(bytes);
+        spirv.position(pos);
+        MEMORY_CACHE.putIfAbsent(key, bytes);
+    }
+
     public static ByteBuffer compileUncached(String glslSource, String debugName) {
+        return compileUncached(glslSource, debugName, OptLevel.ZERO);
+    }
+
+    public static ByteBuffer compileUncached(String glslSource, String debugName, OptLevel optLevel) {
         long compiler = Shaderc.shaderc_compiler_initialize();
         if (compiler == MemoryUtil.NULL) {
             throw new IllegalStateException("Failed to initialize shaderc compiler");
@@ -50,11 +96,9 @@ public final class GlslToSpirvCompiler {
         ByteBuffer entryBuf = MemoryUtil.memUTF8("main", true);
         long result = MemoryUtil.NULL;
         try {
-            // Use optimization_level_zero: shaderc's -O exhaustively inlines all helpers, bloating
-            // Overworld SPIR-V to ~3.8 MB and stalling vkCreateComputePipelines for 15-120+ seconds
-            // on older CPUs/drivers. The GPU Vulkan driver's own backend compiler optimizes SPIR-V.
-            Shaderc.shaderc_compile_options_set_optimization_level(
-                    options, Shaderc.shaderc_optimization_level_zero);
+            // Default OptLevel.ZERO avoids shaderc -O exhaustive helper inlining bloat on large Overworld
+            // shaders; OptLevel.SIZE (-Os) or OptLevel.PERFORMANCE (-O) can be used for compact hot shaders.
+            Shaderc.shaderc_compile_options_set_optimization_level(options, optLevel.shadercLevel);
             Shaderc.shaderc_compile_options_set_target_env(
                     options, Shaderc.shaderc_target_env_vulkan, Shaderc.shaderc_env_version_vulkan_1_1);
             Shaderc.shaderc_compile_options_set_target_spirv(
@@ -100,17 +144,17 @@ public final class GlslToSpirvCompiler {
         }
     }
 
-    private static Path resolveCacheFile(String hash) {
+    private static Path resolveCacheFile(String key) {
         try {
             Path configDir = FabricLoader.getInstance().getConfigDir();
-            return configDir.resolve(CACHE_DIR_NAME).resolve(hash + ".spv");
+            return configDir.resolve(CACHE_DIR_NAME).resolve(key + ".spv");
         } catch (Throwable ignored) {
             return null;
         }
     }
 
-    private static ByteBuffer tryReadCache(String hash) {
-        Path file = resolveCacheFile(hash);
+    private static ByteBuffer tryReadCache(String key) {
+        Path file = resolveCacheFile(key);
         if (file == null || !Files.isRegularFile(file)) {
             return null;
         }
@@ -127,8 +171,8 @@ public final class GlslToSpirvCompiler {
         }
     }
 
-    private static void tryWriteCache(String hash, ByteBuffer spirv) {
-        Path file = resolveCacheFile(hash);
+    private static void tryWriteCache(String key, ByteBuffer spirv) {
+        Path file = resolveCacheFile(key);
         if (file == null) {
             return;
         }

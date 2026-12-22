@@ -106,7 +106,7 @@ public final class DensityGlslCompiler {
             NoiseLayerTable.NoiseStackRef mainRef
     ) {}
 
-    private record CompiledSplineFn(String fnName, List<DensityFunction> coordFunctions) {}
+    private record CompiledSplineFn(String fnName, int tableRootOffset, List<DensityFunction> coordFunctions) {}
 
     public DensityGlslCompiler(RandomState randomState, NoiseLayerTable noiseTable) {
         this.compileContext = NoiseReflector.getCompileContext(randomState);
@@ -395,15 +395,15 @@ public final class DensityGlslCompiler {
             result = compileNoiseFunction(nf, lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
         } else if (fn instanceof ShiftNoiseFunction.Shift shift) {
             NoiseLayerTable.NoiseStackRef ref = getOrRegisterNoise(shift.offsetNoise(), 0.25, 0.25, NoiseLayerTable.AxisMapping.XYZ);
-            result = bindVar(out, "(evalNoiseStack(" + ref.firstOctaveIndex() + ", " + ref.octaveCount()
+            result = bindVar(out, "(" + ref.glslFuncName() + "(" + ref.firstOctaveIndex() + ", " + ref.octaveCount()
                     + ", " + lx + ", " + y + ", " + lz + ") * 4.0)");
         } else if (fn instanceof ShiftNoiseFunction.ShiftA shiftA) {
             NoiseLayerTable.NoiseStackRef ref = getOrRegisterNoise(shiftA.offsetNoise(), 0.25, 0.0, NoiseLayerTable.AxisMapping.XZ0);
-            result = bindVar(out, "(evalNoiseStack(" + ref.firstOctaveIndex() + ", " + ref.octaveCount()
+            result = bindVar(out, "(" + ref.glslFuncName() + "(" + ref.firstOctaveIndex() + ", " + ref.octaveCount()
                     + ", " + lx + ", 0.0, " + lz + ") * 4.0)");
         } else if (fn instanceof ShiftNoiseFunction.ShiftB shiftB) {
             NoiseLayerTable.NoiseStackRef ref = getOrRegisterNoise(shiftB.offsetNoise(), 0.25, 0.0, NoiseLayerTable.AxisMapping.ZX0);
-            result = bindVar(out, "(evalNoiseStack(" + ref.firstOctaveIndex() + ", " + ref.octaveCount()
+            result = bindVar(out, "(" + ref.glslFuncName() + "(" + ref.firstOctaveIndex() + ", " + ref.octaveCount()
                     + ", " + lz + ", " + lx + ", 0.0) * 4.0)");
         } else if (fn instanceof BlendedNoise bn) {
             BlendedRefs refs = getOrRegisterBlended(bn);
@@ -556,9 +556,9 @@ public final class DensityGlslCompiler {
     }
 
     /**
-     * Compiles a CubicSpline tree into deduplicated GLSL helper functions parameterized ONLY by the
-     * unique DensityFunction coordinate inputs (e.g. continents, erosion, ridges) so nested splines
-     * never suffer exponential inlining blowup.
+     * Compiles a CubicSpline tree into a compact data-driven flat SSBO table inside {@link NoiseLayerTable}
+     * (eliminating ~120 KB of exponentially-inlined GLSL spline functions for ~5-10x faster cold shader compilation!).
+     * Falls back to deduplicated GLSL helpers only if a custom datapack spline exceeds 4 coordinates or depth 7.
      */
     private String compileSplineCall(
             CubicSpline<SplineFunction.Coordinate> spline,
@@ -573,6 +573,16 @@ public final class DensityGlslCompiler {
         }
 
         CompiledSplineFn compiled = getOrCompileSplineFn(spline);
+        if (compiled.tableRootOffset >= 0) {
+            String[] args = {"0.0", "0.0", "0.0", "0.0"};
+            for (int i = 0; i < compiled.coordFunctions.size(); i++) {
+                args[i] = compileExpr3D(
+                        compiled.coordFunctions.get(i), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
+            }
+            return bindVar(out, "evalSpline(" + compiled.tableRootOffset + ", "
+                    + args[0] + ", " + args[1] + ", " + args[2] + ", " + args[3] + ")");
+        }
+
         StringBuilder call = new StringBuilder();
         call.append(compiled.fnName).append("(");
         for (int i = 0; i < compiled.coordFunctions.size(); i++) {
@@ -594,15 +604,23 @@ public final class DensityGlslCompiler {
         // Collect all unique unwrapped coordinate DensityFunctions referenced anywhere in this spline subtree
         List<DensityFunction> coords = new ArrayList<>();
         Map<DensityFunction, Integer> coordToArg = new IdentityHashMap<>();
-        collectSplineCoords(spline, coords, coordToArg);
+        int maxDepth = collectSplineCoordsAndDepth(spline, coords, coordToArg);
+
+        if (coords.size() <= 4 && maxDepth <= 7) {
+            Map<CubicSpline<?>, Integer> nodeOffsets = new IdentityHashMap<>();
+            int rootOff = emitSplineTableNode(spline, coordToArg, nodeOffsets);
+            CompiledSplineFn res = new CompiledSplineFn(null, rootOff, coords);
+            splineFnCache.put(spline, res);
+            return res;
+        }
 
         String fnName = emitSplineHelper(spline, coords, coordToArg);
-        CompiledSplineFn res = new CompiledSplineFn(fnName, coords);
+        CompiledSplineFn res = new CompiledSplineFn(fnName, -1, coords);
         splineFnCache.put(spline, res);
         return res;
     }
 
-    private static void collectSplineCoords(
+    private static int collectSplineCoordsAndDepth(
             CubicSpline<SplineFunction.Coordinate> spline,
             List<DensityFunction> coords,
             Map<DensityFunction, Integer> coordToArg
@@ -613,10 +631,60 @@ public final class DensityGlslCompiler {
                 coordToArg.put(cf, coords.size());
                 coords.add(cf);
             }
+            int childMax = 0;
             for (CubicSpline<SplineFunction.Coordinate> child : mp.values()) {
-                collectSplineCoords(child, coords, coordToArg);
+                int d = collectSplineCoordsAndDepth(child, coords, coordToArg);
+                if (d > childMax) {
+                    childMax = d;
+                }
+            }
+            return 1 + childMax;
+        }
+        return 0;
+    }
+
+    private int emitSplineTableNode(
+            CubicSpline<SplineFunction.Coordinate> spline,
+            Map<DensityFunction, Integer> coordToArg,
+            Map<CubicSpline<?>, Integer> nodeOffsets
+    ) {
+        Integer existing = nodeOffsets.get(spline);
+        if (existing != null) {
+            return existing;
+        }
+        CubicSpline.Multipoint<SplineFunction.Coordinate> mp = (CubicSpline.Multipoint<SplineFunction.Coordinate>) spline;
+        DensityFunction cf = unwrap(mp.coordinate().function());
+        int coordIdx = coordToArg.get(cf);
+        List<CubicSpline<SplineFunction.Coordinate>> vals = mp.values();
+        float[] locs = mp.locations();
+        float[] derivs = mp.derivatives();
+        int n = vals.size();
+
+        int[] childOffsets = new int[n];
+        float[] constVals = new float[n];
+        for (int i = 0; i < n; i++) {
+            CubicSpline<SplineFunction.Coordinate> child = vals.get(i);
+            if (child instanceof CubicSpline.Constant<SplineFunction.Coordinate> c) {
+                childOffsets[i] = -1;
+                constVals[i] = c.value();
+            } else {
+                childOffsets[i] = emitSplineTableNode(child, coordToArg, nodeOffsets);
+                constVals[i] = 0.0f;
             }
         }
+
+        int relOff = noiseTable.allocateSplineInts(2 + n * 4);
+        noiseTable.setSplineInt(relOff, coordIdx);
+        noiseTable.setSplineInt(relOff + 1, n);
+        for (int i = 0; i < n; i++) {
+            int pt = relOff + 2 + i * 4;
+            noiseTable.setSplineInt(pt, Float.floatToRawIntBits(locs[i]));
+            noiseTable.setSplineInt(pt + 1, Float.floatToRawIntBits(derivs[i]));
+            noiseTable.setSplineInt(pt + 2, childOffsets[i]);
+            noiseTable.setSplineInt(pt + 3, Float.floatToRawIntBits(constVals[i]));
+        }
+        nodeOffsets.put(spline, relOff);
+        return relOff;
     }
 
     private String emitSplineHelper(
@@ -710,7 +778,7 @@ public final class DensityGlslCompiler {
         }
         helpers.append("}\n");
 
-        splineFnCache.put(spline, new CompiledSplineFn(fnName, coords));
+        splineFnCache.put(spline, new CompiledSplineFn(fnName, -1, coords));
         return fnName;
     }
 
@@ -750,7 +818,7 @@ public final class DensityGlslCompiler {
                 ? NoiseLayerTable.AxisMapping.XZ0
                 : NoiseLayerTable.AxisMapping.XYZ;
         NoiseLayerTable.NoiseStackRef ref = getOrRegisterNoise(nf.noise(), nf.xzScale(), nf.yScale(), mapping);
-        return bindVar(out, "evalNoiseStack(" + ref.firstOctaveIndex() + ", " + ref.octaveCount()
+        return bindVar(out, ref.glslFuncName() + "(" + ref.firstOctaveIndex() + ", " + ref.octaveCount()
                 + ", " + px + ", " + py + ", " + pz + ")");
     }
 

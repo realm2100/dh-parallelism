@@ -15,7 +15,7 @@ public final class DhParallelismConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final String FILE_NAME = "dh-parallelism.json";
 
-    public static final int CURRENT_CONFIG_VERSION = 5;
+    public static final int CURRENT_CONFIG_VERSION = 7;
     /** Distant Horizons' own generator supports data detail levels up to 12; match it. */
     public static final int MAX_SUPPORTED_DETAIL_LEVEL = 12;
 
@@ -41,16 +41,26 @@ public final class DhParallelismConfig {
      */
     public boolean forceDetail0Everywhere = false;
     /**
+     * Lazy / zoom-aware Detail-0 LOD radius in chunks (default = 16):
+     *  - {@code > 0}: generate 1x1 block Detail-0 LODs only within this chunk radius OR when
+     *    the player zooms into a distant section (spyglass / zoom mods). Beyond this radius, LODs stay
+     *    at ultra-fast Detail 1+ until approached or zoomed in.
+     *  - {@code 0}: Zoom / Near-Real-Chunks Only (defers all distant Detail-0 generation until zoomed in).
+     *  - {@code -1}: DH Default (no Detail-0 distance clamping).
+     * Ignored when {@link #forceDetail0Everywhere} is true.
+     */
+    public int lazyDetail0RadiusChunks = 16;
+    /**
      * Enables client-side GPU LOD generation on multiplayer servers that do not have Distant Horizons
      * installed, after the player enters and verifies the world seed via /dhparallelism seed <seed>.
      */
     public boolean enableMultiplayerSeedGen = true;
     /**
-     * Extra radius in chunks to pre-generate beyond Distant Horizons' current render distance so moving
-     * around does not trigger on-the-fly LOD generation spikes (0 = disabled, default = 64 chunks).
+     * Extra radius in chunks to pre-generate beyond Distant Horizons' current render distance when
+     * DH's CPU queues are idle (0 = disabled, default = 32 chunks).
      * Automatically disabled when DH's render distance exceeds highRenderDistanceWarningThreshold.
      */
-    public int lookaheadBufferChunks = 64;
+    public int lookaheadBufferChunks = 32;
     /**
      * Distant Horizons render distance (in chunks) above which DH Parallelism displays a warning in chat
      * and disables extra lookahead pre-generation to avoid excessive VRAM/disk usage (default = 512).
@@ -60,6 +70,21 @@ public final class DhParallelismConfig {
     public int verticalSampleStep = 4;
     /** Number of concurrent Vulkan compute execution slots (ring buffer of command/staging buffers). */
     public int computeSlots = 8;
+    /**
+     * Frame-friendly GPU & CPU feed-rate throttle preset so background LOD generation never chokes
+     * Minecraft's render frames or pegs the CPU via DH's meshing/SQLite workers:
+     *  - "SMOOTH":    ~25% GPU duty cycle, max 2 tiles/dispatch, tight DH CPU backpressure
+     *  - "BALANCED":  ~45% GPU duty cycle, max 4 tiles/dispatch, balanced DH CPU backpressure (default)
+     *  - "FAST":      ~75% GPU duty cycle, max 8 tiles/dispatch, relaxed DH CPU backpressure
+     *  - "UNLIMITED": 100% GPU duty cycle, max 16 tiles/dispatch, no backpressure (max pre-gen / benchmarks)
+     */
+    public String gpuThrottleMode = "BALANCED";
+    /**
+     * Automatically paces GPU LOD dispatches when Distant Horizons' downstream CPU workers
+     * (meshing, SQLite saving, parent downsampling) are backed up, preventing 100% CPU spikes.
+     * Ignored in UNLIMITED throttle mode.
+     */
+    public boolean dhCpuBackpressure = true;
     /** Maximum RLE vertical layers emitted per column (must be >= 4 and <= 32). */
     public int maxRunsPerColumn = 16;
     /** Compile and evaluate Minecraft MaterialRules (grass/sand/snow/terracotta/deepslate/bedrock) on GPU. */
@@ -98,10 +123,15 @@ public final class DhParallelismConfig {
     /** Freeze cold water to ice and place snow layers on GPU LODs using exact vanilla Biome temperature noise. */
     public boolean enableSnowAndIce = true;
     /**
-     * Independent DH Parallelism progress indicator (decoupled from Distant Horizons' own progress setting):
-     * "ACTIONBAR" (default), "CHAT", "LOG", or "OFF".
+     * Generate biome-matched surface foliage (bamboo stalks, riverbank sugar cane, grass, ferns, flowers,
+     * pink petals, dead bushes, and Nether roots) on fine GPU LODs.
      */
-    public String progressDisplayMode = "ACTIONBAR";
+    public boolean enableSurfaceFoliage = true;
+    /**
+     * Independent DH Parallelism progress indicator (decoupled from Distant Horizons' own progress setting):
+     * "HUD" (default, auto-fading top-right card), "ACTIONBAR", "CHAT", "LOG", or "OFF".
+     */
+    public String progressDisplayMode = "HUD";
     /** Enable Distant Horizons API setter validation (slower CPU ingestion, useful for debugging). */
     public boolean runDhApiValidation = false;
     /** Dump generated GLSL shaders to config/dh-parallelism-shaders/ for inspection. */
@@ -116,21 +146,94 @@ public final class DhParallelismConfig {
         maxRunsPerColumn = Math.max(4, Math.min(32, maxRunsPerColumn));
         lookaheadBufferChunks = Math.max(0, Math.min(256, lookaheadBufferChunks));
         highRenderDistanceWarningThreshold = Math.max(128, Math.min(2048, highRenderDistanceWarningThreshold));
+        if (lazyDetail0RadiusChunks < 0) {
+            lazyDetail0RadiusChunks = -1;
+        } else {
+            lazyDetail0RadiusChunks = Math.min(128, lazyDetail0RadiusChunks);
+        }
         if (progressDisplayMode == null
-                || (!progressDisplayMode.equals("ACTIONBAR")
+                || (!progressDisplayMode.equals("HUD")
+                && !progressDisplayMode.equals("ACTIONBAR")
                 && !progressDisplayMode.equals("CHAT")
                 && !progressDisplayMode.equals("LOG")
                 && !progressDisplayMode.equals("OFF"))) {
-            progressDisplayMode = "ACTIONBAR";
+            progressDisplayMode = "HUD";
         }
+        if (gpuThrottleMode == null
+                || (!gpuThrottleMode.equals("SMOOTH")
+                && !gpuThrottleMode.equals("BALANCED")
+                && !gpuThrottleMode.equals("FAST")
+                && !gpuThrottleMode.equals("UNLIMITED"))) {
+            gpuThrottleMode = "BALANCED";
+        }
+    }
+
+    public int getThrottleDutyCyclePercent() {
+        return switch (gpuThrottleMode != null ? gpuThrottleMode : "BALANCED") {
+            case "SMOOTH" -> 30;
+            case "FAST" -> 85;
+            case "UNLIMITED" -> 100;
+            default -> 60; // BALANCED
+        };
+    }
+
+    public int getThrottleMaxBatchTiles() {
+        return switch (gpuThrottleMode != null ? gpuThrottleMode : "BALANCED") {
+            case "SMOOTH" -> 4;
+            case "FAST" -> 12;
+            case "UNLIMITED" -> 16;
+            default -> 8; // BALANCED
+        };
+    }
+
+    public long getThrottleMinCooldownMs() {
+        return switch (gpuThrottleMode != null ? gpuThrottleMode : "BALANCED") {
+            case "SMOOTH" -> 4L;
+            case "BALANCED" -> 1L;
+            default -> 0L;
+        };
+    }
+
+    /** Maximum concurrent DH WorldGenerationQueue sections kept in flight for the GPU batcher. */
+    public int getMaxInFlightDhTasks() {
+        return switch (gpuThrottleMode != null ? gpuThrottleMode : "BALANCED") {
+            case "SMOOTH" -> 16;
+            case "FAST" -> 40;
+            case "UNLIMITED" -> 48;
+            default -> 32; // BALANCED
+        };
+    }
+
+    /** Retrieval queue floor for DH's GeneratedFullDataSourceProvider so save/meshing queues don't balloon. */
+    public int getDhQueueFloor() {
+        return switch (gpuThrottleMode != null ? gpuThrottleMode : "BALANCED") {
+            case "SMOOTH" -> 64;
+            case "FAST" -> 192;
+            case "UNLIMITED" -> 256;
+            default -> 128; // BALANCED
+        };
+    }
+
+    /** High-water backlog ceiling across DH's CPU FileHandler + UpdatePropagator (+ extreme RenderLoading excess). */
+    public int getDhCpuBacklogLimit() {
+        return switch (gpuThrottleMode != null ? gpuThrottleMode : "BALANCED") {
+            case "SMOOTH" -> 64;
+            case "FAST" -> 320;
+            case "UNLIMITED" -> Integer.MAX_VALUE;
+            default -> 160; // BALANCED
+        };
+    }
+
+    public boolean isGpuThrottled() {
+        return getThrottleDutyCyclePercent() < 100;
     }
 
     /**
      * Upgrades config files written by older versions. Returns true if anything changed.
      * Files from before configVersion existed deserialize with configVersion = 0.
      */
-    private boolean migrate() {
-        if (configVersion >= CURRENT_CONFIG_VERSION) {
+    public boolean migrate() {
+        if (configVersion == CURRENT_CONFIG_VERSION) {
             return false;
         }
         if (configVersion < 2 && maxDetailLevel == 4) {
@@ -146,6 +249,28 @@ public final class DhParallelismConfig {
             skipInvisibleUndergroundFeatures = true;
             enableProceduralTrees = true;
             enableSnowAndIce = true;
+        }
+        if (configVersion < 6) {
+            // v6 adds frame-friendly GPU throttling, DH CPU-queue backpressure, and lazy/zoom Detail-0 gating
+            gpuThrottleMode = "BALANCED";
+            dhCpuBackpressure = true;
+            lazyDetail0RadiusChunks = 16;
+            if (lookaheadBufferChunks == 64) {
+                lookaheadBufferChunks = 32;
+            }
+        }
+        if (configVersion < 7) {
+            // v7 defaults progressDisplayMode to the auto-fading top-right HUD card and enables surface foliage
+            enableSurfaceFoliage = true;
+            if (progressDisplayMode == null || progressDisplayMode.equals("ACTIONBAR")) {
+                progressDisplayMode = "HUD";
+            }
+        } else if (configVersion > CURRENT_CONFIG_VERSION) {
+            // Cleanly normalize future configs back to current defaults
+            dhCpuBackpressure = true;
+            if (maxRunsPerColumn > 16) {
+                maxRunsPerColumn = 16;
+            }
         }
         configVersion = CURRENT_CONFIG_VERSION;
         return true;

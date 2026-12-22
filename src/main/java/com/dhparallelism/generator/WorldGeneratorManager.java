@@ -50,6 +50,16 @@ public final class WorldGeneratorManager {
     private static volatile String activeCompileDimension = null;
     private static volatile long activeCompileStartNanos = 0L;
 
+    public static void beginCompileStatus(String dimId) {
+        activeCompileStartNanos = System.nanoTime();
+        activeCompileDimension = formatDimensionName(dimId);
+    }
+
+    public static void endCompileStatus() {
+        activeCompileDimension = null;
+        activeCompileStartNanos = 0L;
+    }
+
     public static String getActiveCompileDimension() {
         return activeCompileDimension;
     }
@@ -289,6 +299,7 @@ public final class WorldGeneratorManager {
             }
         }, "DH-Parallelism-ChunkInit-" + spec.dimId().replace(':', '_'));
         initThread.setDaemon(true);
+        initThread.setPriority(Thread.MIN_PRIORITY);
         initThread.start();
     }
 
@@ -434,8 +445,10 @@ public final class WorldGeneratorManager {
 
     public String getGpuSummary() {
         if (vulkanContext != null && !vulkanContext.isClosed()) {
+            String prioTag = vulkanContext.isLowGlobalPriorityEnabled() ? ", low-prio" : "";
             return vulkanContext.getDeviceName() + " ("
-                    + VulkanComputeContext.deviceTypeName(vulkanContext.getDeviceType()) + ")";
+                    + VulkanComputeContext.deviceTypeName(vulkanContext.getDeviceType())
+                    + prioTag + ")";
         }
         if (vulkanInitError != null) {
             return "Unavailable (" + vulkanInitError + ")";

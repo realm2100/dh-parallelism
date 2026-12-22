@@ -1,7 +1,7 @@
 package com.dhparallelism.compiler;
 
 import com.dhparallelism.config.DhParallelismConfig;
-import com.dhparallelism.vulkan.VulkanComputePipeline;
+
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseSettings;
@@ -12,6 +12,8 @@ import net.minecraft.world.level.levelgen.RandomState;
  * live NoiseRouter, BiomeSource, and MaterialRule.
  */
 public final class WorldShaderAssembler {
+    /** Compute workgroup size (8x8 = 64 threads per workgroup). */
+    public static final int WORKGROUP_SIZE = 8;
     /** Maximum independent LOD tiles batched in a single Vulkan compute dispatch. */
     public static final int MAX_BATCH_TILES = 16;
     /** Maximum 16x16 chunks batched in a single StepTerrain Vulkan compute dispatch. */
@@ -90,6 +92,8 @@ public final class WorldShaderAssembler {
                 config.enableSeaLevelFluid,
                 config.enableProceduralTrees,
                 config.enableSnowAndIce,
+                config.enableSurfaceFoliage,
+                true,
                 true
         );
     }
@@ -103,7 +107,7 @@ public final class WorldShaderAssembler {
             DhParallelismConfig config
     ) {
         // High-precision terrain shader (STEP_Y=2 with linear zero-crossing refinement -> <0.5 block accuracy, 2x faster!),
-        // no fake trees/snow/ice (unmodified vanilla StepFeatures adds real ones!)
+        // no fake trees/snow/ice/foliage and no LOD cave-sealing (unmodified vanilla StepFeatures adds real ones!)
         return assemble(
                 settings,
                 randomState,
@@ -117,7 +121,9 @@ public final class WorldShaderAssembler {
                 config.enableSeaLevelFluid,
                 false,
                 false,
-                true
+                false,
+                true,
+                false
         );
     }
 
@@ -134,7 +140,9 @@ public final class WorldShaderAssembler {
             boolean enableSeaLevelFluid,
             boolean enableProceduralTrees,
             boolean enableSnowAndIce,
-            boolean computeSteep
+            boolean enableSurfaceFoliage,
+            boolean computeSteep,
+            boolean isLodShader
     ) {
         NoiseSettings ns = settings.noiseSettings();
         int minY = ns.minY();
@@ -145,18 +153,19 @@ public final class WorldShaderAssembler {
         BiomeTreeCompiler.CompiledBiomes biomes = BiomeTreeCompiler.compile(biomeSource);
         DensityGlslCompiler densityCompiler = new DensityGlslCompiler(randomState, noiseTable);
         DensityGlslCompiler.CompiledRouter router = densityCompiler.compile(settings.noiseRouter());
+        boolean compileFeatures = isLodShader && (enableProceduralTrees || enableSurfaceFoliage || (maxBatchTiles == MAX_BATCH_TILES));
         MaterialRuleGlslCompiler.CompiledMaterials materials = MaterialRuleGlslCompiler.compile(
-                settings, randomState, noiseTable, biomes,
+                settings, randomState, noiseTable, biomeSource, biomes,
                 enableMaterialRules,
-                enableProceduralTrees || (maxBatchTiles == MAX_BATCH_TILES),
-                enableSnowAndIce || (maxBatchTiles == MAX_BATCH_TILES));
+                compileFeatures,
+                isLodShader && (enableSnowAndIce || (maxBatchTiles == MAX_BATCH_TILES)));
 
         int intsPerCol = 1 + 2 * maxRuns;
 
         StringBuilder sb = new StringBuilder(32768);
         sb.append("#version 450\n");
-        sb.append("layout(local_size_x = ").append(VulkanComputePipeline.WORKGROUP_SIZE)
-                .append(", local_size_y = ").append(VulkanComputePipeline.WORKGROUP_SIZE)
+        sb.append("layout(local_size_x = ").append(WORKGROUP_SIZE)
+                .append(", local_size_y = ").append(WORKGROUP_SIZE)
                 .append(", local_size_z = 1) in;\n\n");
 
         // Constants
@@ -171,8 +180,10 @@ public final class WorldShaderAssembler {
         sb.append("const bool HAS_CEILING = ").append(hasCeiling).append(";\n");
         sb.append("const bool ENABLE_FLUID = ").append(enableSeaLevelFluid && !materials.fluidIsAir()).append(";\n");
         sb.append("const bool FLUID_IS_LAVA = ").append(materials.fluidIsLava()).append(";\n");
+        sb.append("const bool IS_LOD_SHADER = ").append(isLodShader).append(";\n");
         sb.append("const bool ENABLE_TREES = ").append(enableProceduralTrees).append(";\n");
         sb.append("const bool ENABLE_SNOW_ICE = ").append(enableSnowAndIce).append(";\n");
+        sb.append("const bool ENABLE_FOLIAGE = ").append(enableSurfaceFoliage).append(";\n");
         sb.append("const bool COMPUTE_STEEP = ").append(computeSteep).append(";\n");
         boolean useCellGrid = router.hasCellGrid() && (height % router.cellSizeY() == 0);
         int cellX = useCellGrid ? router.cellSizeX() : 4;
@@ -182,7 +193,7 @@ public final class WorldShaderAssembler {
         boolean hasCellAux = useCellGrid && router.hasCellAux();
         int col2DBytes = (router.col2DFieldCount() + 6) * 4;
         int bytesPerCorner = col2DBytes + cellSlicesY * (hasCellAux ? 8 : 4);
-        int maxCorners1D = (25 * bytesPerCorner + 512 <= 15360) ? 5 : 3;
+        int maxCorners1D = (25 * bytesPerCorner + 512 <= (isLodShader ? 13312 : 15360)) ? 5 : 3;
         int maxCornersXZ = maxCorners1D * maxCorners1D;
         int col2DBufSize = useCellGrid ? maxCornersXZ : 1;
         int coreBufSize = useCellGrid ? (maxCornersXZ * cellSlicesY) : 1;
@@ -209,8 +220,10 @@ public final class WorldShaderAssembler {
         sb.append("} permBuf;\n\n");
 
         sb.append("struct BiomeNode {\n");
-        sb.append("    float minP[7];\n");
-        sb.append("    float maxP[7];\n");
+        sb.append("    vec4 min0123;\n");
+        sb.append("    vec4 min456_max0;\n");
+        sb.append("    vec4 max1234;\n");
+        sb.append("    vec2 max56;\n");
         sb.append("    int childStartOrBiome;\n");
         sb.append("    int childCount;\n");
         sb.append("};\n");
@@ -235,14 +248,17 @@ public final class WorldShaderAssembler {
         sb.append("    uint data[];\n");
         sb.append("} outBuf;\n\n");
 
-        sb.append("shared int s_topY[").append(VulkanComputePipeline.WORKGROUP_SIZE)
-                .append("][").append(VulkanComputePipeline.WORKGROUP_SIZE).append("];\n");
+        sb.append("shared int s_topY[").append(WORKGROUP_SIZE)
+                .append("][").append(WORKGROUP_SIZE).append("];\n");
+        sb.append("shared uint s_topMeta[").append(WORKGROUP_SIZE)
+                .append("][").append(WORKGROUP_SIZE).append("];\n");
         sb.append("int g_tilePhaseBase = 0;\n");
         sb.append("int g_originX = 0;\n");
         sb.append("int g_originZ = 0;\n\n");
 
-        // Math & Noise Primitives (exact Minecraft 26.4 math)
+        // Math & Noise Primitives (exact Minecraft 26.4 math) + Portable 64-bit Xoroshiro128++ RNG
         appendNoiseAndMathPrimitives(sb, router, noiseTable);
+        Glsl64BitLib.appendLibrary(sb, randomState.seed());
 
         // Biome classifier
         appendBiomeClassifier(sb, biomes);
@@ -263,8 +279,8 @@ public final class WorldShaderAssembler {
         sb.append(materials.evalSurfaceDepthGlsl()).append("\n");
         sb.append(materials.evalMaterialGlsl()).append("\n");
 
-        // Main compute kernel
-        appendMainKernel(sb);
+        // Main compute kernel (includes deterministic vanilla Xoroshiro128++ features)
+        appendMainKernel(sb, materials.deterministicFeatures().glslSource());
 
         return new CompiledDimensionShader(
                 sb.toString(),
@@ -312,8 +328,10 @@ public final class WorldShaderAssembler {
         sb.append("} permBuf;\n\n");
 
         sb.append("struct BiomeNode {\n");
-        sb.append("    float minP[7];\n");
-        sb.append("    float maxP[7];\n");
+        sb.append("    vec4 min0123;\n");
+        sb.append("    vec4 min456_max0;\n");
+        sb.append("    vec4 max1234;\n");
+        sb.append("    vec2 max56;\n");
         sb.append("    int childStartOrBiome;\n");
         sb.append("    int childCount;\n");
         sb.append("};\n");
@@ -454,7 +472,8 @@ public final class WorldShaderAssembler {
                 }
 
                 int perm(int base, int idx) {
-                    return permBuf.perms[base + (idx & 255)];
+                    uint u = uint(idx) & 255u;
+                    return int((uint(permBuf.perms[base + int(u >> 2u)]) >> ((u & 3u) << 3u)) & 255u);
                 }
 
                 float fade(float t) {
@@ -556,7 +575,27 @@ public final class WorldShaderAssembler {
                     return 70.0 * (n0 + n1 + n2);
                 }
 
-                float evalNoiseStack(int firstOct, int octCount, float lx, float y, float lz) {
+                float evalPerlinStack(int firstOct, int octCount, float lx, float y, float lz) {
+                    float acc = 0.0;
+                    int endOct = firstOct + octCount;
+                    for (int i = firstOct; i < endOct; i++) {
+                        int m = i * 8;
+                        int permBase = permBuf.perms[m];
+                        int axisMap = (permBuf.perms[m + 1] >> 4) & 0xF;
+                        float freqXZ = intBitsToFloat(permBuf.perms[m + 2]);
+                        float freqY  = intBitsToFloat(permBuf.perms[m + 3]);
+                        float amp    = intBitsToFloat(permBuf.perms[m + 4]);
+                        vec4 ph = params.phases[g_tilePhaseBase + i];
+
+                        float px = lx * freqXZ + ph.x;
+                        float py = (axisMap == 2) ? (y * freqXZ + ph.y) : ((axisMap == 1) ? ph.y : (y * freqY + ph.y));
+                        float pz = (axisMap == 2) ? ph.z : (lz * freqXZ + ph.z);
+                        acc += amp * perlin3D(permBase, px, py, pz);
+                    }
+                    return acc;
+                }
+
+                float evalSmearedStack(int firstOct, int octCount, float lx, float y, float lz) {
                     float acc = 0.0;
                     int endOct = firstOct + octCount;
                     for (int i = firstOct; i < endOct; i++) {
@@ -564,38 +603,30 @@ public final class WorldShaderAssembler {
                         int permBase = permBuf.perms[m];
                         int flags = permBuf.perms[m + 1];
                         int kind = flags & 0xF;
-                        int axisMap = (flags >> 4) & 0xF;
                         float freqXZ = intBitsToFloat(permBuf.perms[m + 2]);
                         float freqY  = intBitsToFloat(permBuf.perms[m + 3]);
                         float amp    = intBitsToFloat(permBuf.perms[m + 4]);
-                        float fudgeY = intBitsToFloat(permBuf.perms[m + 5]);
+                        float fudgeY = (kind == 1) ? intBitsToFloat(permBuf.perms[m + 5]) : 0.0;
                         vec4 ph = params.phases[g_tilePhaseBase + i];
 
-                        float px, py, pz;
-                        if (axisMap == 2) {
-                            // ZX0 (ShiftB): caller passes (lz, lx, 0.0)
-                            px = lx * freqXZ + ph.x;
-                            py = y  * freqXZ + ph.y;
-                            pz = ph.z;
-                        } else if (axisMap == 1) {
-                            // XZ0 (2D noise)
-                            px = lx * freqXZ + ph.x;
-                            py = ph.y;
-                            pz = lz * freqXZ + ph.z;
-                        } else {
-                            // XYZ (3D noise)
-                            px = lx * freqXZ + ph.x;
-                            py = y  * freqY  + ph.y;
-                            pz = lz * freqXZ + ph.z;
-                        }
+                        float px = lx * freqXZ + ph.x;
+                        float py = y * freqY + ph.y;
+                        float pz = lz * freqXZ + ph.z;
+                        acc += amp * smearedPerlin3D(permBase, px, py, pz, y * freqY, fudgeY);
+                    }
+                    return acc;
+                }
 
-                        if (kind == 2) {
-                            acc += amp * simplex2D(permBase, px, pz);
-                        } else if (kind == 1) {
-                            acc += amp * smearedPerlin3D(permBase, px, py, pz, y * freqY, fudgeY);
-                        } else {
-                            acc += amp * perlin3D(permBase, px, py, pz);
-                        }
+                float evalSimplexStack(int firstOct, int octCount, float lx, float y, float lz) {
+                    float acc = 0.0;
+                    int endOct = firstOct + octCount;
+                    for (int i = firstOct; i < endOct; i++) {
+                        int m = i * 8;
+                        int permBase = permBuf.perms[m];
+                        float freqXZ = intBitsToFloat(permBuf.perms[m + 2]);
+                        float amp    = intBitsToFloat(permBuf.perms[m + 4]);
+                        vec4 ph = params.phases[g_tilePhaseBase + i];
+                        acc += amp * simplex2D(permBase, lx * freqXZ + ph.x, lz * freqXZ + ph.z);
                     }
                     return acc;
                 }
@@ -606,14 +637,158 @@ public final class WorldShaderAssembler {
                     int mainFirst, int mainCnt,
                     float lx, float y, float lz
                 ) {
-                    float mainVal = clamp(evalNoiseStack(mainFirst, mainCnt, lx, y, lz) + 0.5, 0.0, 1.0);
-                    if (mainVal <= 0.0) return evalNoiseStack(minFirst, minCnt, lx, y, lz);
-                    if (mainVal >= 1.0) return evalNoiseStack(maxFirst, maxCnt, lx, y, lz);
-                    float lo = evalNoiseStack(minFirst, minCnt, lx, y, lz);
-                    float hi = evalNoiseStack(maxFirst, maxCnt, lx, y, lz);
+                    float mainVal = clamp(evalSmearedStack(mainFirst, mainCnt, lx, y, lz) + 0.5, 0.0, 1.0);
+                    float lo = (mainVal < 1.0) ? evalSmearedStack(minFirst, minCnt, lx, y, lz) : 0.0;
+                    float hi = (mainVal > 0.0) ? evalSmearedStack(maxFirst, maxCnt, lx, y, lz) : 0.0;
                     return mix(lo, hi, mainVal);
                 }
                 """);
+
+        if (noiseTable.splineDataSize() > 0) {
+            sb.append("const int SPLINE_BASE = ").append(noiseTable.getSplineBaseOffset()).append(";\n");
+            sb.append("""
+                    float evalSpline(int rootRelOff, float p0, float p1, float p2, float p3) {
+                        int stOff[8];
+                        int stPhase[8];
+                        int stSeg[8];
+                        float stV0[8];
+                        float stT[8];
+                        float stD0[8];
+                        float stD1[8];
+                        int sp = 0;
+                        stOff[0] = rootRelOff;
+                        stPhase[0] = 0;
+                        float retVal = 0.0;
+
+                        while (sp >= 0) {
+                            int phase = stPhase[sp];
+                            int relOff = stOff[sp];
+                            if (phase == 0) {
+                                int base = SPLINE_BASE + relOff;
+                                int coordIdx = permBuf.perms[base];
+                                int n = permBuf.perms[base + 1];
+                                float c = (coordIdx == 0) ? p0 : ((coordIdx == 1) ? p1 : ((coordIdx == 2) ? p2 : p3));
+
+                                if (n == 1) {
+                                    int childOff = permBuf.perms[base + 4];
+                                    if (childOff < 0) {
+                                        retVal = intBitsToFloat(permBuf.perms[base + 5]);
+                                        sp--;
+                                    } else {
+                                        stOff[sp] = childOff;
+                                        stPhase[sp] = 0;
+                                    }
+                                } else {
+                                    float l0 = intBitsToFloat(permBuf.perms[base + 2]);
+                                    if (c <= l0) {
+                                        float d0 = intBitsToFloat(permBuf.perms[base + 3]);
+                                        int childOff = permBuf.perms[base + 4];
+                                        float slopeAdd = d0 * (c - l0);
+                                        if (childOff < 0) {
+                                            retVal = intBitsToFloat(permBuf.perms[base + 5]) + slopeAdd;
+                                            sp--;
+                                        } else if (d0 == 0.0) {
+                                            stOff[sp] = childOff;
+                                            stPhase[sp] = 0;
+                                        } else {
+                                            stPhase[sp] = 3;
+                                            stV0[sp] = slopeAdd;
+                                            sp++;
+                                            stOff[sp] = childOff;
+                                            stPhase[sp] = 0;
+                                        }
+                                    } else {
+                                        int lastPt = base + 2 + (n - 1) * 4;
+                                        float lLast = intBitsToFloat(permBuf.perms[lastPt]);
+                                        if (c >= lLast) {
+                                            float dLast = intBitsToFloat(permBuf.perms[lastPt + 1]);
+                                            int childOff = permBuf.perms[lastPt + 2];
+                                            float slopeAdd = dLast * (c - lLast);
+                                            if (childOff < 0) {
+                                                retVal = intBitsToFloat(permBuf.perms[lastPt + 3]) + slopeAdd;
+                                                sp--;
+                                            } else if (dLast == 0.0) {
+                                                stOff[sp] = childOff;
+                                                stPhase[sp] = 0;
+                                            } else {
+                                                stPhase[sp] = 3;
+                                                stV0[sp] = slopeAdd;
+                                                sp++;
+                                                stOff[sp] = childOff;
+                                                stPhase[sp] = 0;
+                                            }
+                                        } else {
+                                            int seg = 0;
+                                            for (int i = 0; i < n - 1; i++) {
+                                                float li1 = intBitsToFloat(permBuf.perms[base + 2 + (i + 1) * 4]);
+                                                if (c < li1) {
+                                                    seg = i;
+                                                    break;
+                                                }
+                                            }
+                                            int pt0 = base + 2 + seg * 4;
+                                            int pt1 = pt0 + 4;
+                                            float loc0 = intBitsToFloat(permBuf.perms[pt0]);
+                                            float loc1 = intBitsToFloat(permBuf.perms[pt1]);
+                                            float dl = loc1 - loc0;
+                                            float t = (c - loc0) / dl;
+                                            float d0 = intBitsToFloat(permBuf.perms[pt0 + 1]) * dl;
+                                            float d1 = intBitsToFloat(permBuf.perms[pt1 + 1]) * dl;
+                                            int c0 = permBuf.perms[pt0 + 2];
+                                            int c1 = permBuf.perms[pt1 + 2];
+                                            if (c0 < 0 && c1 < 0) {
+                                                float v0 = intBitsToFloat(permBuf.perms[pt0 + 3]);
+                                                float v1 = intBitsToFloat(permBuf.perms[pt1 + 3]);
+                                                retVal = hermiteSpline(v0, v1, d0, d1, t);
+                                                sp--;
+                                            } else if (c0 < 0) {
+                                                stPhase[sp] = 2;
+                                                stV0[sp] = intBitsToFloat(permBuf.perms[pt0 + 3]);
+                                                stT[sp] = t;
+                                                stD0[sp] = d0;
+                                                stD1[sp] = d1;
+                                                sp++;
+                                                stOff[sp] = c1;
+                                                stPhase[sp] = 0;
+                                            } else {
+                                                stPhase[sp] = 1;
+                                                stSeg[sp] = seg;
+                                                stT[sp] = t;
+                                                stD0[sp] = d0;
+                                                stD1[sp] = d1;
+                                                sp++;
+                                                stOff[sp] = c0;
+                                                stPhase[sp] = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (phase == 1) {
+                                int pt1 = SPLINE_BASE + relOff + 2 + (stSeg[sp] + 1) * 4;
+                                int c1 = permBuf.perms[pt1 + 2];
+                                if (c1 < 0) {
+                                    float v1 = intBitsToFloat(permBuf.perms[pt1 + 3]);
+                                    retVal = hermiteSpline(retVal, v1, stD0[sp], stD1[sp], stT[sp]);
+                                    sp--;
+                                } else {
+                                    stPhase[sp] = 2;
+                                    stV0[sp] = retVal;
+                                    sp++;
+                                    stOff[sp] = c1;
+                                    stPhase[sp] = 0;
+                                }
+                            } else if (phase == 2) {
+                                retVal = hermiteSpline(stV0[sp], retVal, stD0[sp], stD1[sp], stT[sp]);
+                                sp--;
+                            } else {
+                                retVal = retVal + stV0[sp];
+                                sp--;
+                            }
+                        }
+                        return retVal;
+                    }
+                    """);
+        }
 
         if (router.hasEndIsland()) {
             int octIdx = router.endIslandOctaveIndex();
@@ -651,19 +826,22 @@ public final class WorldShaderAssembler {
     private static void appendBiomeClassifier(StringBuilder sb, BiomeTreeCompiler.CompiledBiomes biomes) {
         if (biomes.mode() == BiomeTreeCompiler.Mode.MULTI_NOISE_RTREE) {
             sb.append("""
-                    float rtreeBoxDistSq(int nodeIdx, float p[7]) {
-                        float sum = 0.0;
-                        for (int a = 0; a < 7; a++) {
-                            float lo = biomeTree.nodes[nodeIdx].minP[a];
-                            float hi = biomeTree.nodes[nodeIdx].maxP[a];
-                            float d = p[a] > hi ? (p[a] - hi) : (p[a] < lo ? (lo - p[a]) : 0.0);
-                            sum += d * d;
-                        }
-                        return sum;
+                    float rtreeBoxDistSq(int nodeIdx, vec4 t0123, vec3 t456) {
+                        vec4 lo0 = biomeTree.nodes[nodeIdx].min0123;
+                        vec4 m456_hi0 = biomeTree.nodes[nodeIdx].min456_max0;
+                        vec4 hi1234 = biomeTree.nodes[nodeIdx].max1234;
+                        vec2 hi56 = biomeTree.nodes[nodeIdx].max56;
+                        vec4 hi0 = vec4(m456_hi0.w, hi1234.xyz);
+                        vec3 lo1 = m456_hi0.xyz;
+                        vec3 hi1 = vec3(hi1234.w, hi56);
+                        vec4 d0 = max(max(lo0 - t0123, t0123 - hi0), vec4(0.0));
+                        vec3 d1 = max(max(lo1 - t456, t456 - hi1), vec3(0.0));
+                        return dot(d0, d0) + dot(d1, d1);
                     }
 
                     uint classifyBiome(int wx, int wy, int wz, float temp, float hum, float cont, float eros, float depth, float weird) {
-                        float target[7] = float[7](temp, hum, cont, eros, depth, weird, 0.0);
+                        vec4 t0123 = vec4(temp, hum, cont, eros);
+                        vec3 t456 = vec3(depth, weird, 0.0);
                         // Iterative parent-cursor DFS stack: supports arbitrary branching factor (MC 26.4 uses 19-ary R-Tree!)
                         // Depth 12 supports up to 19^12 leaves with zero stack overflow and minimal register pressure.
                         int nodeStack[12];
@@ -692,7 +870,7 @@ public final class WorldShaderAssembler {
                             cursorStack[sp - 1] = ci + 1;
 
                             int child = biomeTree.nodes[parent].childStartOrBiome + ci;
-                            float d = rtreeBoxDistSq(child, target);
+                            float d = rtreeBoxDistSq(child, t0123, t456);
                             if (d >= bestDist) {
                                 continue;
                             }
@@ -738,7 +916,7 @@ public final class WorldShaderAssembler {
         sb.append("\n");
     }
 
-    private static void appendMainKernel(StringBuilder sb) {
+    private static void appendMainKernel(StringBuilder sb, String detFeaturesGlsl) {
         sb.append("""
                 const int MAX_SOLID_SPANS = 8;
 
@@ -766,19 +944,11 @@ public final class WorldShaderAssembler {
 
                 void emitRun(inout RunWriter w, int botRel, int topRel, uint blockId, uint biomeId, uint skyLight, uint blkLight) {
                     if (topRel <= botRel) return;
-                    if (w.count > 0 && w.lastBot == topRel
-                        && w.lastBlock == blockId && w.lastBiome == biomeId
-                        && w.lastSky == skyLight && w.lastBlkLight == blkLight) {
+                    if (w.count > 0 && (w.count >= MAX_RUNS
+                            || (w.lastBot == topRel && w.lastBlock == blockId && w.lastBiome == biomeId
+                                && w.lastSky == skyLight && w.lastBlkLight == blkLight))) {
                         w.lastBot = botRel;
-                        int slot = w.outBase + 1 + (w.count - 1) * 2;
-                        outBuf.data[slot] = packWord0(w.lastBot, w.lastTop, w.lastSky, w.lastBlkLight);
-                        return;
-                    }
-                    if (w.count >= MAX_RUNS) {
-                        // Extend last run down to botRel to preserve gap-free invariant
-                        w.lastBot = botRel;
-                        int slot = w.outBase + 1 + (w.count - 1) * 2;
-                        outBuf.data[slot] = packWord0(w.lastBot, w.lastTop, w.lastSky, w.lastBlkLight);
+                        outBuf.data[w.outBase + 1 + (w.count - 1) * 2] = packWord0(w.lastBot, w.lastTop, w.lastSky, w.lastBlkLight);
                         return;
                     }
                     int slot = w.outBase + 1 + w.count * 2;
@@ -795,37 +965,40 @@ public final class WorldShaderAssembler {
 
                 struct TreeColumn {
                     bool hit;
-                    int trunkTop;
-                    int leafBot;
-                    int leafTop;
+                    int trunkTopRel;
+                    int leafBotRel;
+                    int leafTopRel;
                     uint trunkBlk;
                     uint leafBlk;
                     bool shadesGround;
                     bool canHoldSnow;
                 };
 
-                TreeColumn evalProceduralTree(int wx, int wz, int blockStep, uint biomeId, uint soilKind, int headroom, bool allowIceSpikes) {
+                bool isValidTreeSoil(uint style, uint soilKind) {
+                    if ((style >= 1u && style <= 7u) || style == 13u) {
+                        return (soilKind == 1u);
+                    } else if (style == 8u) {
+                        return (soilKind == 3u);
+                    } else if (style == 9u) {
+                        return (soilKind == 2u);
+                    } else if (style == 10u) {
+                        return (soilKind == 4u || soilKind == 5u);
+                    } else if (style == 11u) {
+                        return (soilKind == 1u || soilKind == 6u);
+                    }
+                    return false;
+                }
+
+                TreeColumn evalProceduralTree(
+                        int wx, int wz, int wgOriginX, int wgOriginZ, int blockStep,
+                        uint biomeId, uint soilKind, int sTop, int cursorRel,
+                        int colMaxSlope, bool allowIceSpikes, bool isCeilingSpan
+                ) {
                     TreeColumn res = TreeColumn(false, 0, 0, 0, 0u, 0u, false, false);
+                    int headroom = cursorRel - sTop;
                     uvec4 cfg = getBiomeTreeCfg(biomeId);
                     uint style = cfg.x;
                     if (style == 0u || style == 12u || headroom < 4 || (style == 11u && !allowIceSpikes)) {
-                        return res;
-                    }
-
-                    // Match valid ground block to feature style
-                    bool validSoil = false;
-                    if ((style >= 1u && style <= 7u) || style == 13u) {
-                        validSoil = (soilKind == 1u);
-                    } else if (style == 8u) {
-                        validSoil = (soilKind == 3u);
-                    } else if (style == 9u) {
-                        validSoil = (soilKind == 2u);
-                    } else if (style == 10u) {
-                        validSoil = (soilKind == 4u || soilKind == 5u);
-                    } else if (style == 11u) {
-                        validSoil = (soilKind == 1u || soilKind == 6u);
-                    }
-                    if (!validSoil) {
                         return res;
                     }
 
@@ -834,325 +1007,454 @@ public final class WorldShaderAssembler {
                     uint altChance = (cfg.y >> 16u) & 0xFFu;
                     uint seedSalt = (uint(permBuf.perms[0]) * 1664525u) ^ (uint(permBuf.perms[1]) * 1013904223u) ^ 0x517CC1B7u;
 
-                    // Coarse LOD mode (detail >= 2, blockStep >= 4): anti-aliased forest canopy coverage
+                    // Coarse LOD mode (detail >= 2, blockStep >= 4):
+                    // Slope-filtered forest columns with REAL wood trunks beneath raised leafy crowns (never solid leaf pillars!)
                     if (blockStep >= 4) {
-                        if (coarseCoverage == 0u) {
+                        if (!isValidTreeSoil(style, soilKind) || coarseCoverage == 0u) {
+                            return res;
+                        }
+                        // Suppress foliage smearing on sheer cliffs / steep mountain walls
+                        int cliffThresh = max(8, blockStep * 2);
+                        if (!isCeilingSpan && colMaxSlope >= cliffThresh) {
                             return res;
                         }
                         int gx = floorDiv(wx, blockStep);
                         int gz = floorDiv(wz, blockStep);
                         uint hc = hashU32(gx, gz, seedSalt ^ 0x2F6E2B1u);
-                        if ((hc & 0xFFu) >= coarseCoverage) {
+                        // Moderate coarse canopy coverage slightly (~78%) so step>=4 forests show realistic
+                        // silhouetted tree gaps instead of solid flat mesas when transitioning to step 1..2!
+                        uint effCov = (coarseCoverage * 200u) >> 8u;
+                        if ((hc & 0xFFu) >= effCov) {
                             return res;
                         }
                         bool useAlt = ((hc >> 8u) & 0xFFu) < altChance;
+                        uint chosenTrunk = useAlt ? (cfg.z >> 16u) : (cfg.z & 0xFFFFu);
                         uint chosenLeaf = useAlt ? (cfg.w >> 16u) : (cfg.w & 0xFFFFu);
-                        int coarseH;
+
                         if (style == 11u) {
-                            // Ice Spikes in coarse LODs: mostly flush packed-ice patches + occasional slender tall spires (never chunky blobs!)
+                            // Ice Spikes in coarse LODs: flush packed-ice patches + occasional slender tall spires
+                            int spireH;
                             if (blockStep >= 8) {
-                                coarseH = (((hc >> 16u) & 7u) < 2u) ? (8 + int((hc >> 19u) % 14u)) : 1;
+                                spireH = (((hc >> 16u) & 7u) < 2u) ? (8 + int((hc >> 19u) % 14u)) : 1;
                             } else {
-                                coarseH = (((hc >> 16u) & 7u) == 0u) ? (18 + int((hc >> 19u) % 14u))
+                                spireH = (((hc >> 16u) & 7u) == 0u) ? (18 + int((hc >> 19u) % 14u))
                                         : (((hc >> 16u) & 3u) == 0u ? (7 + int((hc >> 19u) % 8u)) : 1);
                             }
-                        } else {
-                            coarseH = (style == 3u) ? (11 + int((hc >> 16u) % 8u))
-                                    : (style == 13u) ? (8 + int((hc >> 16u) % 4u))
-                                    : (style == 2u || style == 4u || style == 10u) ? (5 + int((hc >> 16u) % 3u))
-                                    : (3 + int((hc >> 16u) % 3u));
-                        }
-                        coarseH = min(coarseH, headroom);
-                        if (coarseH <= 0) {
+                            spireH = min(spireH, headroom);
+                            if (spireH <= 0) {
+                                return res;
+                            }
+                            res.hit = true;
+                            res.trunkTopRel = sTop + spireH;
+                            res.trunkBlk = chosenTrunk;
+                            res.leafBlk = chosenLeaf;
                             return res;
                         }
+
+                        if (style == 9u) {
+                            // Desert cactus in coarse LODs
+                            int cactusH = min(headroom, 2 + int((hc >> 16u) % 2u));
+                            res.hit = true;
+                            res.trunkTopRel = sTop + cactusH;
+                            res.trunkBlk = chosenTrunk;
+                            res.leafBlk = chosenTrunk;
+                            return res;
+                        }
+
+                        int coarseH = (style == 3u) ? (12 + int((hc >> 16u) % 8u))
+                                : (style == 13u) ? (8 + int((hc >> 16u) % 4u))
+                                : (style == 2u || style == 4u || style == 10u) ? (6 + int((hc >> 16u) % 3u))
+                                : (5 + int((hc >> 16u) % 3u));
+                        // Trim height slightly on steep slopes so distant hillside trees look compact and natural
+                        if (!isCeilingSpan && colMaxSlope >= max(4, blockStep)) {
+                            coarseH = max(4, (coarseH * 3) / 4);
+                        }
+                        coarseH = min(coarseH, headroom);
+                        if (coarseH < 3) {
+                            return res;
+                        }
+
+                        int trunkH;
+                        if (style == 2u) {
+                            // Spruce foliage hangs low around a short visible trunk base
+                            trunkH = max(1, coarseH / 4);
+                        } else if (style == 3u || style == 13u) {
+                            trunkH = max(3, (coarseH * 44) / 100);
+                        } else {
+                            trunkH = max(2, (coarseH * 38) / 100);
+                        }
+                        trunkH = min(trunkH, max(1, coarseH - 2));
+
                         res.hit = true;
-                        res.trunkTop = 0;
-                        res.leafBot = 0;
-                        res.leafTop = coarseH;
-                        res.trunkBlk = chosenLeaf;
+                        res.trunkTopRel = sTop + trunkH;
+                        res.leafBotRel = sTop + trunkH;
+                        res.leafTopRel = sTop + coarseH;
+                        res.trunkBlk = chosenTrunk;
                         res.leafBlk = chosenLeaf;
-                        res.shadesGround = (style != 11u);
+                        res.shadesGround = true;
                         res.canHoldSnow = ((style >= 1u && style <= 7u) || style == 13u);
                         return res;
                     }
 
-                    // Fine LOD mode (detail 0 & 1, blockStep 1..2): 3D trunks (including 2x2 giants) + shaped canopies
+                    // Fine LOD mode (detail 0 & 1, blockStep 1..2):
+                    // 3x3 cell neighborhood gather with shared-memory trunk height anchoring (zero hillside smearing,
+                    // zero flat-sliced cell edges, and grid-aligned trunks at Detail 1).
                     bool wideCell = (style == 3u || style == 4u || style == 5u || style == 6u || style == 7u || style == 8u || style == 11u);
                     int cellSize = (style == 3u) ? 10 : (wideCell ? 8 : 6);
-                    int margin = (style == 3u) ? 4 : (wideCell ? 3 : 2);
-                    int cx = floorDiv(wx, cellSize);
-                    int cz = floorDiv(wz, cellSize);
+                    int jitterSpan = max(1, cellSize - 2);
+                    int maxReach = (style == 3u) ? 5 : ((style == 4u || style == 5u || style == 6u || style == 7u) ? 4 : 3);
+                    int baseCx = floorDiv(wx, cellSize);
+                    int baseCz = floorDiv(wz, cellSize);
 
-                    uint h0 = hashU32(cx, cz, seedSalt);
-                    if ((h0 & 0xFFu) >= cellDensity) {
-                        return res;
-                    }
-                    uint h1 = hashU32(cx, cz, seedSalt ^ 0x9E3779B9u);
+                    int bestTrunkTop = 0;
+                    uint bestTrunkBlk = 0u;
+                    int bestLeafBot = WORLD_HEIGHT;
+                    int bestLeafTop = 0;
+                    uint bestLeafBlk = 0u;
 
-                    int tx = cx * cellSize + margin + int((h0 >> 8u) & 1u);
-                    int tz = cz * cellSize + margin + int((h0 >> 9u) & 1u);
-                    int dx = wx - tx;
-                    int dz = wz - tz;
-                    int adx = abs(dx);
-                    int adz = abs(dz);
-                    int cheb = max(adx, adz);
-                    int manh = adx + adz;
-                    int dist2 = dx * dx + dz * dz;
+                    for (int oz = -1; oz <= 1; oz++) {
+                        for (int ox = -1; ox <= 1; ox++) {
+                            int cx = baseCx + ox;
+                            int cz = baseCz + oz;
+                            uint h0 = hashU32(cx, cz, seedSalt);
+                            if ((h0 & 0xFFu) >= cellDensity) {
+                                continue;
+                            }
 
-                    bool useAlt = ((h0 >> 16u) & 0xFFu) < altChance;
-                    uint trunkBlk = useAlt ? (cfg.z >> 16u) : (cfg.z & 0xFFFFu);
-                    uint leafBlk = useAlt ? (cfg.w >> 16u) : (cfg.w & 0xFFFFu);
+                            int tx = cx * cellSize + 1 + int((h0 >> 8u) % uint(jitterSpan));
+                            int tz = cz * cellSize + 1 + int((h0 >> 12u) % uint(jitterSpan));
+                            // At Detail 1 (blockStep == 2), align trunks to even sampled coordinates so trunks never vanish
+                            if (blockStep == 2) {
+                                tx = tx & ~1;
+                                tz = tz & ~1;
+                            }
 
-                    int trunkTop = 0;
-                    int leafBot = 0;
-                    int leafTop = 0;
+                            int dx = wx - tx;
+                            int dz = wz - tz;
+                            int adx = abs(dx);
+                            int adz = abs(dz);
+                            if (adx > maxReach || adz > maxReach) {
+                                continue;
+                            }
 
-                    if (style == 1u) {
-                        // Oak / Birch / Poplar: classic rounded crown
-                        int th = 4 + int(h1 % 3u);
-                        if (dx == 0 && dz == 0) {
-                            trunkTop = th;
-                            leafBot = th;
-                            leafTop = th + 3;
-                        } else if (cheb <= 1) {
-                            leafBot = th - 1;
-                            leafTop = (manh <= 1) ? (th + 3) : (th + 2);
-                        } else if (cheb == 2 && manh <= 3) {
-                            leafBot = th - 1;
-                            leafTop = th + 1;
-                        }
-                    } else if (style == 2u) {
-                        // Spruce / Pine: conical silhouette
-                        int th = 6 + int(h1 % 5u);
-                        if (dx == 0 && dz == 0) {
-                            trunkTop = th;
-                            leafBot = th;
-                            leafTop = th + 2;
-                        } else if (manh == 1) {
-                            leafBot = 2;
-                            leafTop = th + 1;
-                        } else if (cheb == 1) {
-                            leafBot = 2;
-                            leafTop = th - 1;
-                        } else if (cheb == 2 && manh <= 3) {
-                            leafBot = 2;
-                            leafTop = max(4, th - 3);
-                        }
-                    } else if (style == 3u) {
-                        // Giant 2x2 Old-Growth Spruce / Pine & Giant 2x2 Jungle (mixed with 1x1 trees)
-                        bool giant2x2 = ((h1 & 3u) != 0u); // 75% giant 2x2, 25% regular 1x1
-                        if (giant2x2) {
-                            int th = 16 + int((h1 >> 2u) % 11u); // 16..26 blocks tall!
-                            bool inTrunk2x2 = (dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1);
-                            float rdx = float(dx) - 0.5;
-                            float rdz = float(dz) - 0.5;
-                            float r2 = rdx * rdx + rdz * rdz;
-                            if (leafBlk == BLOCK_SPRUCE_LEAVES) {
-                                // Tall 2x2 mega spruce/pine with tiered conical foliage
-                                if (inTrunk2x2) {
-                                    trunkTop = th;
-                                    leafBot = th;
-                                    leafTop = th + ((dx == 0 && dz == 0) ? 4 : 3);
-                                } else if (r2 <= 2.6) {
-                                    leafBot = max(5, th - 14);
-                                    leafTop = th + 2;
-                                } else if (r2 <= 6.6) {
-                                    leafBot = max(5, th - 13);
-                                    leafTop = th - 1;
-                                } else if (r2 <= 12.6) {
-                                    leafBot = max(5, th - 11);
-                                    leafTop = max(leafBot + 2, th - 5);
+                            // Anchor entire tree vertically to the TRUNK column's ground height & validate the TRUNK's
+                            // exact soil/slope/biome from shared memory (eliminates floating trunkless canopies near
+                            // stone/calcite cliffs AND vertical leaf streaks across workgroup borders!).
+                            int trunkGroundY = sTop;
+                            if (!isCeilingSpan) {
+                                int ltx = floorDiv(tx - wgOriginX, blockStep);
+                                int ltz = floorDiv(tz - wgOriginZ, blockStep);
+                                bool insideWg = (ltx >= 0 && ltx <= 7 && ltz >= 0 && ltz <= 7);
+                                int clx = clamp(ltx, 0, 7);
+                                int clz = clamp(ltz, 0, 7);
+                                trunkGroundY = s_topY[clx][clz];
+                                if (trunkGroundY <= 0) {
+                                    continue;
                                 }
-                            } else {
-                                // Giant 2x2 jungle tree with broad high canopy
-                                if (inTrunk2x2) {
+                                if (ENABLE_FLUID && !FLUID_IS_LAVA && trunkGroundY < SEA_LEVEL_REL) {
+                                    continue;
+                                }
+                                uint trunkMeta = s_topMeta[clx][clz];
+                                uint trunkSoil = trunkMeta >> 24u;
+                                int trunkSlope = int((trunkMeta >> 16u) & 0xFFu);
+                                uint trunkBiome = trunkMeta & 0xFFFFu;
+                                if (!isValidTreeSoil(style, trunkSoil)) {
+                                    continue;
+                                }
+                                if (getBiomeTreeCfg(trunkBiome).x != style) {
+                                    continue;
+                                }
+                                int maxTrunkSlope = (blockStep == 1) ? 3 : 4;
+                                if (insideWg) {
+                                    if (trunkSlope >= maxTrunkSlope) {
+                                        continue;
+                                    }
+                                } else {
+                                    // Neighboring workgroup trunk: reject steep/cliff borders so clamped heights never smear!
+                                    int maxBorderSlope = (blockStep == 1) ? 2 : 3;
+                                    if (trunkSlope >= maxBorderSlope || colMaxSlope >= maxTrunkSlope) {
+                                        continue;
+                                    }
+                                    if (abs(trunkGroundY - sTop) > 2) {
+                                        continue;
+                                    }
+                                }
+                            } else if (!isValidTreeSoil(style, soilKind)) {
+                                continue;
+                            }
+
+                            uint h1 = hashU32(cx, cz, seedSalt ^ 0x9E3779B9u);
+                            int cheb = max(adx, adz);
+                            int manh = adx + adz;
+                            int dist2 = dx * dx + dz * dz;
+
+                            bool useAlt = ((h0 >> 16u) & 0xFFu) < altChance;
+                            uint trunkBlk = useAlt ? (cfg.z >> 16u) : (cfg.z & 0xFFFFu);
+                            uint leafBlk = useAlt ? (cfg.w >> 16u) : (cfg.w & 0xFFFFu);
+
+                            int trunkTop = 0;
+                            int leafBot = 0;
+                            int leafTop = 0;
+
+                            if (style == 1u) {
+                                // Oak / Birch / Poplar: classic rounded crown
+                                int th = 4 + int(h1 % 3u);
+                                if (dx == 0 && dz == 0) {
                                     trunkTop = th;
                                     leafBot = th;
                                     leafTop = th + 3;
-                                } else if (r2 <= 6.6) {
-                                    leafBot = th - 2;
-                                    leafTop = th + 3;
-                                } else if (r2 <= 12.6) {
-                                    leafBot = th - 2;
-                                    leafTop = th + 2;
-                                } else if (r2 <= 16.6) {
+                                } else if (cheb <= 1) {
+                                    leafBot = th - 1;
+                                    leafTop = (manh <= 1) ? (th + 3) : (th + 2);
+                                } else if (cheb == 2 && manh <= 3) {
                                     leafBot = th - 1;
                                     leafTop = th + 1;
                                 }
+                            } else if (style == 2u) {
+                                // Spruce / Pine: conical silhouette
+                                int th = 6 + int(h1 % 5u);
+                                if (dx == 0 && dz == 0) {
+                                    trunkTop = th;
+                                    leafBot = th;
+                                    leafTop = th + 2;
+                                } else if (manh == 1) {
+                                    leafBot = 2;
+                                    leafTop = th + 1;
+                                } else if (cheb == 1) {
+                                    leafBot = 2;
+                                    leafTop = th - 1;
+                                } else if (cheb == 2 && manh <= 3) {
+                                    leafBot = 2;
+                                    leafTop = max(4, th - 3);
+                                }
+                            } else if (style == 3u) {
+                                // Giant 2x2 Old-Growth Spruce / Pine & Giant 2x2 Jungle (mixed with 1x1 trees)
+                                bool giant2x2 = ((h1 & 3u) != 0u); // 75% giant 2x2, 25% regular 1x1
+                                if (giant2x2) {
+                                    int th = 16 + int((h1 >> 2u) % 11u); // 16..26 blocks tall!
+                                    bool inTrunk2x2 = (dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1);
+                                    float rdx = float(dx) - 0.5;
+                                    float rdz = float(dz) - 0.5;
+                                    float r2 = rdx * rdx + rdz * rdz;
+                                    if (leafBlk == BLOCK_SPRUCE_LEAVES) {
+                                        if (inTrunk2x2) {
+                                            trunkTop = th;
+                                            leafBot = th;
+                                            leafTop = th + ((dx == 0 && dz == 0) ? 4 : 3);
+                                        } else if (r2 <= 2.6) {
+                                            leafBot = max(5, th - 14);
+                                            leafTop = th + 2;
+                                        } else if (r2 <= 6.6) {
+                                            leafBot = max(5, th - 13);
+                                            leafTop = th - 1;
+                                        } else if (r2 <= 12.6) {
+                                            leafBot = max(5, th - 11);
+                                            leafTop = max(leafBot + 2, th - 5);
+                                        }
+                                    } else {
+                                        if (inTrunk2x2) {
+                                            trunkTop = th;
+                                            leafBot = th;
+                                            leafTop = th + 3;
+                                        } else if (r2 <= 6.6) {
+                                            leafBot = th - 2;
+                                            leafTop = th + 3;
+                                        } else if (r2 <= 12.6) {
+                                            leafBot = th - 2;
+                                            leafTop = th + 2;
+                                        } else if (r2 <= 16.6) {
+                                            leafBot = th - 1;
+                                            leafTop = th + 1;
+                                        }
+                                    }
+                                } else {
+                                    int th = 7 + int((h1 >> 2u) % 5u);
+                                    if (dx == 0 && dz == 0) {
+                                        trunkTop = th;
+                                        leafBot = th;
+                                        leafTop = th + 2;
+                                    } else if (dist2 <= 2) {
+                                        leafBot = (leafBlk == BLOCK_SPRUCE_LEAVES) ? 3 : (th - 2);
+                                        leafTop = th + 1;
+                                    } else if (dist2 <= 5) {
+                                        leafBot = (leafBlk == BLOCK_SPRUCE_LEAVES) ? 3 : (th - 1);
+                                        leafTop = max(leafBot + 1, th - 1);
+                                    }
+                                }
+                            } else if (style == 4u) {
+                                // Dark Oak / Pale Oak: authentic 2x2 trunk + thick broad continuous canopy
+                                int th = 5 + int(h1 % 3u);
+                                bool inTrunk2x2 = (dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1);
+                                float rdx = float(dx) - 0.5;
+                                float rdz = float(dz) - 0.5;
+                                float r2 = rdx * rdx + rdz * rdz;
+                                if (inTrunk2x2) {
+                                    trunkTop = th;
+                                    leafBot = th;
+                                    leafTop = th + 4;
+                                } else if (r2 <= 3.0) {
+                                    leafBot = th - 1;
+                                    leafTop = th + 4;
+                                } else if (r2 <= 7.0) {
+                                    leafBot = th - 1;
+                                    leafTop = th + 3;
+                                } else if (r2 <= 11.5) {
+                                    leafBot = th;
+                                    leafTop = th + 2;
+                                }
+                            } else if (style == 13u) {
+                                // Old-Growth Tall Birch (slender 1x1 tall birch trunk + rounded crown)
+                                int th = 9 + int(h1 % 5u);
+                                if (dx == 0 && dz == 0) {
+                                    trunkTop = th;
+                                    leafBot = th;
+                                    leafTop = th + 3;
+                                } else if (cheb <= 1) {
+                                    leafBot = th - 1;
+                                    leafTop = (manh <= 1) ? (th + 3) : (th + 2);
+                                } else if (cheb == 2 && manh <= 3) {
+                                    leafBot = th - 1;
+                                    leafTop = th + 1;
+                                }
+                            } else if (style == 5u) {
+                                // Acacia: flat wide umbrella canopy
+                                int th = 4 + int(h1 % 3u);
+                                if (dx == 0 && dz == 0) {
+                                    trunkTop = th;
+                                    leafBot = th;
+                                    leafTop = th + 2;
+                                } else if (dist2 <= 5) {
+                                    leafBot = th;
+                                    leafTop = th + 2;
+                                } else if (dist2 <= 10) {
+                                    leafBot = th;
+                                    leafTop = th + 1;
+                                }
+                            } else if (style == 6u) {
+                                // Cherry Blossom: billowing wide pink crown
+                                int th = 5 + int(h1 % 3u);
+                                if (dx == 0 && dz == 0) {
+                                    trunkTop = th;
+                                    leafBot = th;
+                                    leafTop = th + 3;
+                                } else if (dist2 <= 2) {
+                                    leafBot = th - 1;
+                                    leafTop = th + 3;
+                                } else if (dist2 <= 6) {
+                                    leafBot = th - 1;
+                                    leafTop = th + 2;
+                                } else if (dist2 <= 10) {
+                                    leafBot = th - 2;
+                                    leafTop = th + 1;
+                                }
+                            } else if (style == 7u) {
+                                // Swamp / Mangrove: wide low leafy crown
+                                int th = 4 + int(h1 % 3u);
+                                if (dx == 0 && dz == 0) {
+                                    trunkTop = th;
+                                    leafBot = th;
+                                    leafTop = th + 2;
+                                } else if (dist2 <= 5) {
+                                    leafBot = th - 1;
+                                    leafTop = th + 2;
+                                } else if (dist2 <= 9) {
+                                    leafBot = th - 1;
+                                    leafTop = th + 1;
+                                }
+                            } else if (style == 8u) {
+                                // Giant Mushroom
+                                int th = 4 + int(h1 % 3u);
+                                if (dx == 0 && dz == 0) {
+                                    trunkTop = th;
+                                    leafBot = th;
+                                    leafTop = th + 2;
+                                } else if (dist2 <= 2) {
+                                    leafBot = th;
+                                    leafTop = th + 2;
+                                } else if (dist2 <= 5) {
+                                    leafBot = th;
+                                    leafTop = th + 1;
+                                }
+                            } else if (style == 9u) {
+                                // Desert Cactus (1x1 column)
+                                if (dx == 0 && dz == 0) {
+                                    trunkTop = 2 + int(h1 % 3u);
+                                }
+                            } else if (style == 10u) {
+                                // Nether Huge Fungus (Crimson / Warped)
+                                int th = 5 + int(h1 % 5u);
+                                if (dx == 0 && dz == 0) {
+                                    trunkTop = th;
+                                    leafBot = th;
+                                    leafTop = th + 2;
+                                } else if (cheb <= 1) {
+                                    leafBot = th - 2;
+                                    leafTop = th + 2;
+                                } else if (cheb == 2 && manh <= 3) {
+                                    leafBot = th - 2;
+                                    leafTop = th + 1;
+                                }
+                            } else if (style == 11u) {
+                                // Vanilla-style Ice Spikes: slender tapered needles + rare 24-42 block spires + ground ice patch
+                                bool tallSpire = ((h1 & 3u) == 0u);
+                                int spireH = tallSpire ? (24 + int((h1 >> 2u) % 19u)) : (9 + int((h1 >> 2u) % 10u));
+                                if (dx == 0 && dz == 0) {
+                                    trunkTop = spireH;
+                                } else if (manh == 1) {
+                                    int sideH = tallSpire ? ((spireH * 45) / 100) : ((spireH * 40) / 100);
+                                    int jitter = int((hashU32(wx, wz, seedSalt ^ 0x511CEu) & 3u)) - 1;
+                                    trunkTop = max(1, sideH + jitter);
+                                } else if (cheb == 1) {
+                                    trunkTop = tallSpire ? max(1, spireH / 6) : ((h1 & 8u) != 0u ? 2 : 1);
+                                } else if (tallSpire && dist2 <= 5) {
+                                    trunkTop = 1;
+                                }
                             }
-                        } else {
-                            // Companion 1x1 spruce or jungle tree
-                            int th = 7 + int((h1 >> 2u) % 5u);
-                            if (dx == 0 && dz == 0) {
-                                trunkTop = th;
-                                leafBot = th;
-                                leafTop = th + 2;
-                            } else if (dist2 <= 2) {
-                                leafBot = (leafBlk == BLOCK_SPRUCE_LEAVES) ? 3 : (th - 2);
-                                leafTop = th + 1;
-                            } else if (dist2 <= 5) {
-                                leafBot = (leafBlk == BLOCK_SPRUCE_LEAVES) ? 3 : (th - 1);
-                                leafTop = max(leafBot + 1, th - 1);
+
+                            int absTrunkTop = (trunkTop > 0) ? min(cursorRel, trunkGroundY + trunkTop) : 0;
+                            int absLeafBot = (leafTop > leafBot) ? max(sTop, trunkGroundY + leafBot) : 0;
+                            int absLeafTop = (leafTop > leafBot) ? min(cursorRel, trunkGroundY + leafTop) : 0;
+
+                            if (absTrunkTop > sTop && absTrunkTop > bestTrunkTop) {
+                                bestTrunkTop = absTrunkTop;
+                                bestTrunkBlk = trunkBlk;
                             }
-                        }
-                    } else if (style == 4u) {
-                        // Dark Oak / Pale Oak: authentic 2x2 trunk + thick broad continuous canopy
-                        int th = 5 + int(h1 % 3u);
-                        bool inTrunk2x2 = (dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1);
-                        float rdx = float(dx) - 0.5;
-                        float rdz = float(dz) - 0.5;
-                        float r2 = rdx * rdx + rdz * rdz;
-                        if (inTrunk2x2) {
-                            trunkTop = th;
-                            leafBot = th;
-                            leafTop = th + 4;
-                        } else if (r2 <= 3.0) {
-                            leafBot = th - 1;
-                            leafTop = th + 4;
-                        } else if (r2 <= 7.0) {
-                            leafBot = th - 1;
-                            leafTop = th + 3;
-                        } else if (r2 <= 11.5) {
-                            leafBot = th;
-                            leafTop = th + 2;
-                        }
-                    } else if (style == 13u) {
-                        // Old-Growth Tall Birch (slender 1x1 tall birch trunk + rounded crown)
-                        int th = 9 + int(h1 % 5u);
-                        if (dx == 0 && dz == 0) {
-                            trunkTop = th;
-                            leafBot = th;
-                            leafTop = th + 3;
-                        } else if (cheb <= 1) {
-                            leafBot = th - 1;
-                            leafTop = (manh <= 1) ? (th + 3) : (th + 2);
-                        } else if (cheb == 2 && manh <= 3) {
-                            leafBot = th - 1;
-                            leafTop = th + 1;
-                        }
-                    } else if (style == 5u) {
-                        // Acacia: flat wide umbrella canopy
-                        int th = 4 + int(h1 % 3u);
-                        if (dx == 0 && dz == 0) {
-                            trunkTop = th;
-                            leafBot = th;
-                            leafTop = th + 2;
-                        } else if (dist2 <= 5) {
-                            leafBot = th;
-                            leafTop = th + 2;
-                        } else if (dist2 <= 10) {
-                            leafBot = th;
-                            leafTop = th + 1;
-                        }
-                    } else if (style == 6u) {
-                        // Cherry Blossom: billowing wide pink crown
-                        int th = 5 + int(h1 % 3u);
-                        if (dx == 0 && dz == 0) {
-                            trunkTop = th;
-                            leafBot = th;
-                            leafTop = th + 3;
-                        } else if (dist2 <= 2) {
-                            leafBot = th - 1;
-                            leafTop = th + 3;
-                        } else if (dist2 <= 6) {
-                            leafBot = th - 1;
-                            leafTop = th + 2;
-                        } else if (dist2 <= 10) {
-                            leafBot = th - 2;
-                            leafTop = th + 1;
-                        }
-                    } else if (style == 7u) {
-                        // Swamp / Mangrove: wide low leafy crown
-                        int th = 4 + int(h1 % 3u);
-                        if (dx == 0 && dz == 0) {
-                            trunkTop = th;
-                            leafBot = th;
-                            leafTop = th + 2;
-                        } else if (dist2 <= 5) {
-                            leafBot = th - 1;
-                            leafTop = th + 2;
-                        } else if (dist2 <= 9) {
-                            leafBot = th - 1;
-                            leafTop = th + 1;
-                        }
-                    } else if (style == 8u) {
-                        // Giant Mushroom
-                        int th = 4 + int(h1 % 3u);
-                        if (dx == 0 && dz == 0) {
-                            trunkTop = th;
-                            leafBot = th;
-                            leafTop = th + 2;
-                        } else if (dist2 <= 2) {
-                            leafBot = th;
-                            leafTop = th + 2;
-                        } else if (dist2 <= 5) {
-                            leafBot = th;
-                            leafTop = th + 1;
-                        }
-                    } else if (style == 9u) {
-                        // Desert Cactus (1x1 column)
-                        if (dx == 0 && dz == 0) {
-                            trunkTop = 2 + int(h1 % 3u);
-                        }
-                    } else if (style == 10u) {
-                        // Nether Huge Fungus (Crimson / Warped)
-                        int th = 5 + int(h1 % 5u);
-                        if (dx == 0 && dz == 0) {
-                            trunkTop = th;
-                            leafBot = th;
-                            leafTop = th + 2;
-                        } else if (cheb <= 1) {
-                            leafBot = th - 2;
-                            leafTop = th + 2;
-                        } else if (cheb == 2 && manh <= 3) {
-                            leafBot = th - 2;
-                            leafTop = th + 1;
-                        }
-                    } else if (style == 11u) {
-                        // Vanilla-style Ice Spikes: slender tapered needles + rare 24-42 block spires + ground ice patch
-                        bool tallSpire = ((h1 & 3u) == 0u);
-                        int spireH = tallSpire ? (24 + int((h1 >> 2u) % 19u)) : (9 + int((h1 >> 2u) % 10u));
-                        if (dx == 0 && dz == 0) {
-                            trunkTop = spireH;
-                        } else if (manh == 1) {
-                            // Sharp narrow taper: top 45-55% is a crisp 1x1 needle tip!
-                            int sideH = tallSpire ? ((spireH * 45) / 100) : ((spireH * 40) / 100);
-                            int jitter = int((hashU32(wx, wz, seedSalt ^ 0x511CEu) & 3u)) - 1;
-                            trunkTop = max(1, sideH + jitter);
-                        } else if (cheb == 1) {
-                            // Tiny flared pedestal at the bottom only (never a fat 3x3 bulb)
-                            trunkTop = tallSpire ? max(1, spireH / 6) : ((h1 & 8u) != 0u ? 2 : 1);
-                        } else if (tallSpire && dist2 <= 5) {
-                            // Flush 1-block packed-ice ground apron around tall spires
-                            trunkTop = 1;
+                            if (absLeafTop > absLeafBot) {
+                                if (bestLeafTop == 0) {
+                                    bestLeafBot = absLeafBot;
+                                    bestLeafTop = absLeafTop;
+                                    bestLeafBlk = leafBlk;
+                                } else {
+                                    bestLeafBot = min(bestLeafBot, absLeafBot);
+                                    if (absLeafTop >= bestLeafTop) {
+                                        bestLeafTop = absLeafTop;
+                                        bestLeafBlk = leafBlk;
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    // Clamp strictly within available headroom and enforce non-overlapping top-down ranges
-                    int maxH = max(trunkTop, leafTop);
-                    if (maxH <= 0 || maxH > headroom) {
-                        return res;
+                    // Enforce strictly non-overlapping top-down RLE ranges
+                    if (bestTrunkTop > sTop && bestLeafTop > bestLeafBot && bestLeafBot < bestTrunkTop) {
+                        bestLeafBot = bestTrunkTop;
                     }
-                    if (trunkTop > 0 && leafTop > leafBot && leafBot < trunkTop) {
-                        leafBot = trunkTop;
+                    if (bestLeafTop <= bestLeafBot) {
+                        bestLeafBot = 0;
+                        bestLeafTop = 0;
                     }
-                    if (leafTop <= leafBot) {
-                        leafBot = 0;
-                        leafTop = 0;
-                    }
-                    if (trunkTop <= 0 && leafTop <= 0) {
+                    if (bestTrunkTop <= sTop && bestLeafTop <= sTop) {
                         return res;
                     }
 
                     res.hit = true;
-                    res.trunkTop = trunkTop;
-                    res.leafBot = leafBot;
-                    res.leafTop = leafTop;
-                    res.trunkBlk = trunkBlk;
-                    res.leafBlk = leafBlk;
-                    res.shadesGround = (leafTop > leafBot);
-                    res.canHoldSnow = ((style >= 1u && style <= 7u) || style == 13u) && (leafTop > leafBot);
+                    res.trunkTopRel = (bestTrunkTop > sTop) ? bestTrunkTop : 0;
+                    res.leafBotRel = bestLeafBot;
+                    res.leafTopRel = bestLeafTop;
+                    res.trunkBlk = bestTrunkBlk;
+                    res.leafBlk = bestLeafBlk;
+                    res.shadesGround = (bestLeafTop > bestLeafBot);
+                    res.canHoldSnow = ((style >= 1u && style <= 7u) || style == 13u) && (bestLeafTop > bestLeafBot);
                     return res;
                 }
 
@@ -1177,6 +1479,56 @@ public final class WorldShaderAssembler {
                     float v01 = float(hashU32(ix, iz + 1, salt) & 1023u) * (1.0 / 1023.0);
                     float v11 = float(hashU32(ix + 1, iz + 1, salt) & 1023u) * (1.0 / 1023.0);
                     return mix(mix(v00, v10, fx), mix(v01, v11, fx), fz);
+                }
+
+                /**
+                 * Exact vanilla MC 26.4 {@code SurfaceExtensions.extendFrozenOcean} column evaluator.
+                 * Generates the primary broad, flat-topped, seed-exact Frozen Ocean icebergs at ALL detail levels.
+                 */
+                IcebergCol evalSurfaceIceberg(float lx, float lz, int wx, int wz, uint skyBiome, int waterDepth, int airHeadroom) {
+                    IcebergCol res = IcebergCol(false, 0, 0, 0, 0u, 0u);
+                    if (!HAS_FROZEN_OCEAN_EXT || waterDepth < 1 || airHeadroom < 2) {
+                        return res;
+                    }
+                    if (getBiomeTreeCfg(skyBiome).x != 12u) {
+                        return res;
+                    }
+
+                    float surf = abs(evalIcebergSurface(lx, lz) * 8.25);
+                    float pillar = evalIcebergPillar(lx, lz) * 15.0;
+                    float d = min(surf, pillar);
+                    if (d <= 1.8) {
+                        return res;
+                    }
+
+                    float roof = abs(evalIcebergPillarRoof(lx, lz) * 1.5);
+                    float h = min(d * d * 1.2, ceil(roof * 40.0) + 14.0);
+                    if (getHeightAdjustedTemperature(lx, lz, skyBiome, SEA_LEVEL) > 0.1) {
+                        h -= 2.0;
+                    }
+                    if (h <= 2.0) {
+                        return res;
+                    }
+
+                    int aboveH = min(airHeadroom, int(h));
+                    if (aboveH <= 0) {
+                        return res;
+                    }
+                    int keelD = min(waterDepth, int(h) + 7);
+
+                    // Exact vanilla snow cap: 2..5 snow blocks above seaLevel + 18 + rand(10)
+                    uint rh = hashU32(wx, wz, 0x50CE4E1Bu);
+                    int maxSnow = 2 + int(rh & 3u);
+                    int snowStartAbove = 18 + int((rh >> 2u) % 10u);
+                    int snowCap = (aboveH > snowStartAbove) ? min(maxSnow, aboveH - snowStartAbove) : 0;
+
+                    res.hit = true;
+                    res.aboveH = aboveH;
+                    res.keelD = keelD;
+                    res.snowCap = min(snowCap, max(0, aboveH - 1));
+                    res.iceBlk = BLOCK_PACKED_ICE;
+                    res.snowBlk = BLOCK_SNOW_BLOCK;
+                    return res;
                 }
 
                 IcebergCol evalIceberg(int wx, int wz, int blockStep, uint biomeId, int waterDepth, int airHeadroom) {
@@ -1232,6 +1584,7 @@ public final class WorldShaderAssembler {
                     float bestH = 0.0;
                     float bestRNorm = 1.0;
                     bool bestBlue = false;
+                    bool bestSteep = false;
 
                     for (int oz = -1; oz <= 1; oz++) {
                         for (int ox = -1; ox <= 1; ox++) {
@@ -1266,6 +1619,7 @@ public final class WorldShaderAssembler {
 
                             // Broad vanilla radius (9..18 blocks) perturbed by craggy lobes
                             bool isBlue = ((h0 >> 16u) & 0xFFu) < altChance;
+                            bool isSteep = !isBlue && (((h1 >> 22u) & 1u) != 0u);
                             float baseRad = isBlue
                                     ? (5.5 + float((h1 >> 12u) & 31u) * (5.5 / 31.0))
                                     : (9.5 + float((h1 >> 12u) & 31u) * (8.5 / 31.0));
@@ -1277,19 +1631,20 @@ public final class WorldShaderAssembler {
                             }
 
                             float rNorm = dist / radius;
-                            // Asymmetric multi-ridge craggy glacial mountain profile (broad rocky skirt + jagged crest)
+                            // Match Mojang IcebergFeature: mix of steep sheer-walled glacial ridges and broad domed bergs
                             float peakH = isBlue
                                     ? (5.0 + float((h1 >> 17u) & 31u) * (9.0 / 31.0))
                                     : (11.0 + float((h1 >> 17u) & 31u) * (23.0 / 31.0));
-                            float slopeProfile = pow(max(0.0, 1.0 - rNorm), 0.92);
-                            // Add craggy spires & stepped ledges along the body of the berg
-                            float cragMod = 0.68 + 0.62 * crag;
-                            // Slight stepped quantization near mid-slopes for authentic blocky glacial terraces
+                            float slopeProfile = isSteep
+                                    ? clamp((1.0 - rNorm) * 2.15, 0.0, 1.0)
+                                    : pow(max(0.0, 1.0 - rNorm), 0.82);
+                            float cragMod = isSteep ? (0.76 + 0.44 * crag) : (0.68 + 0.62 * crag);
                             float h = peakH * slopeProfile * cragMod;
                             if (h > bestH) {
                                 bestH = h;
                                 bestRNorm = rNorm;
                                 bestBlue = isBlue;
+                                bestSteep = isSteep;
                             }
                         }
                     }
@@ -1301,10 +1656,12 @@ public final class WorldShaderAssembler {
 
                     uint iceBlk = bestBlue ? (cfg.z >> 16u) : (cfg.z & 0xFFFFu);
                     uint snowBlk = cfg.w & 0xFFFFu;
-                    // Vanilla-style irregular snow caps concentrated near upper ridges & peaks (not marshmallow blocks!)
+                    // Vanilla-style irregular snow caps concentrated near upper ridges & steep plateaus
                     int snowCap = 0;
-                    if (!bestBlue && aboveH >= 8 && bestRNorm < 0.55 && cragMed > 0.54) {
-                        snowCap = min(3, max(1, int((cragFine * 3.0))));
+                    if (!bestBlue && aboveH >= 7
+                            && ((bestSteep && bestRNorm < 0.72 && cragMed > 0.46)
+                                || (!bestSteep && bestRNorm < 0.55 && cragMed > 0.54))) {
+                        snowCap = min(3, max(1, int(cragFine * 3.0)));
                     }
 
                     res.hit = true;
@@ -1315,6 +1672,9 @@ public final class WorldShaderAssembler {
                     res.snowBlk = snowBlk;
                     return res;
                 }
+                """);
+        sb.append(detFeaturesGlsl);
+        sb.append("""
 
                 void main() {
                     int colX = int(gl_GlobalInvocationID.x);
@@ -1382,10 +1742,17 @@ public final class WorldShaderAssembler {
 
                     int totalSamples = totalCornersXZ * CELL_SLICES_Y;
                     int coarseSteps = WORLD_HEIGHT / STEP_Y + 1;
-                    int loopLimit = useCellGrid ? max(0, (totalSamples - localIdx + 63) / 64) : (activeCol ? coarseSteps : 0);
-                    float prevD = 0.0;
+                    bool coarseTopDown = IS_LOD_SHADER && !useCellGrid && HAS_SKYLIGHT && !HAS_CEILING;
+                    int caveCutoffRel = max(0, SEA_LEVEL_REL - 4);
+                    int loopLimit = useCellGrid ? max(0, (totalSamples - localIdx + 63) / 64) : (activeCol ? (coarseSteps + 4) : 0);
+                    float prevD = -1.0;
                     bool coarseInSolid = false;
                     int coarseSpanStart = 0;
+                    int tdRelY = WORLD_HEIGHT;
+                    int tdPrevRelY = WORLD_HEIGHT;
+                    int tdStep = STEP_Y;
+                    bool tdInSolid = false;
+                    int tdSpanTop = WORLD_HEIGHT;
 
                     for (int iter = 0; iter < loopLimit; iter++) {
                         int sWx;
@@ -1405,6 +1772,12 @@ public final class WorldShaderAssembler {
                             sWz = baseCellZ + cz * CELL_Z;
                             sWy = MIN_Y + cy * CELL_Y;
                             sCol2d = s_cornerCol2D[cIdx];
+                        } else if (coarseTopDown) {
+                            relY = tdRelY;
+                            sWx = wx;
+                            sWz = wz;
+                            sWy = MIN_Y + relY;
+                            sCol2d = col2d;
                         } else {
                             relY = min(iter * STEP_Y, WORLD_HEIGHT);
                             sWx = wx;
@@ -1416,18 +1789,75 @@ public final class WorldShaderAssembler {
                         float sLx = float(sWx - g_originX);
                         float sLz = float(sWz - g_originZ);
                         float coreVal = evalCellCore3D(sLx, float(sWy), sLz, sWx, sWy, sWz, sCol2d);
-                        float auxVal = 1.0;
-                        if (HAS_CELL_AUX && (useCellGrid || coreVal > 0.0)) {
-                            auxVal = clamp(evalCellAux3D(sLx, float(sWy), sLz, sWx, sWy, sWz, sCol2d), -1.0, 1.0);
-                        }
 
                         if (useCellGrid) {
                             s_cellCore[cellSampleIdx] = coreVal;
-                            if (HAS_CELL_AUX) {
-                                s_cellAux[cellSampleIdx] = auxVal;
+                        } else if (coarseTopDown) {
+                            bool nowSolid = (coreVal > 0.0);
+                            if (iter == 0) {
+                                tdInSolid = nowSolid;
+                                tdSpanTop = WORLD_HEIGHT;
+                            } else if (nowSolid != tdInSolid) {
+                                if (tdPrevRelY - relY > STEP_Y) {
+                                    // Stepped 16 blocks across a surface boundary; refine the skipped 8-block midpoint!
+                                    tdStep = STEP_Y;
+                                    tdRelY = tdPrevRelY - STEP_Y;
+                                    continue;
+                                }
+                                float denom = coreVal - prevD;
+                                float t = abs(denom) > 1e-6 ? clamp(coreVal / denom, 0.0, 1.0) : 0.5;
+                                int splitRel = clamp(relY + int(round(t * float(tdPrevRelY - relY))), 0, WORLD_HEIGHT);
+                                if (!tdInSolid) {
+                                    tdInSolid = true;
+                                    tdSpanTop = splitRel;
+                                    if (relY <= caveCutoffRel) {
+                                        if (tdSpanTop > 0 && spanCount < MAX_SOLID_SPANS) {
+                                            spanBot[spanCount] = 0;
+                                            spanTop[spanCount] = tdSpanTop;
+                                            spanCount++;
+                                        }
+                                        tdInSolid = false;
+                                        break;
+                                    }
+                                } else {
+                                    // Exited the underside of an overhang / floating island above sea level!
+                                    if (tdSpanTop > splitRel && spanCount < MAX_SOLID_SPANS) {
+                                        spanBot[spanCount] = splitRel;
+                                        spanTop[spanCount] = tdSpanTop;
+                                        spanCount++;
+                                    }
+                                    tdInSolid = false;
+                                }
+                            } else if (tdInSolid && relY <= caveCutoffRel) {
+                                // Solid rock continuing below sea level -> seal deep underground caves cleanly!
+                                if (tdSpanTop > 0 && spanCount < MAX_SOLID_SPANS) {
+                                    spanBot[spanCount] = 0;
+                                    spanTop[spanCount] = tdSpanTop;
+                                    spanCount++;
+                                }
+                                tdInSolid = false;
+                                break;
                             }
+                            if (relY <= 0) {
+                                if (tdInSolid && tdSpanTop > 0 && spanCount < MAX_SOLID_SPANS) {
+                                    spanBot[spanCount] = 0;
+                                    spanTop[spanCount] = tdSpanTop;
+                                    spanCount++;
+                                }
+                                tdInSolid = false;
+                                break;
+                            }
+                            prevD = coreVal;
+                            tdPrevRelY = relY;
+                            // Adaptive stride: 16-block jumps through deep empty sky air, 8-block precision near terrain
+                            tdStep = (!tdInSolid && coreVal < -0.45 && relY >= STEP_Y * 2) ? (STEP_Y * 2) : STEP_Y;
+                            tdRelY = max(0, relY - tdStep);
                         } else {
-                            float d = HAS_CELL_AUX ? min(coreVal, auxVal) : coreVal;
+                            float auxVal = 1.0;
+                            if (!IS_LOD_SHADER && HAS_CELL_AUX && coreVal > 0.0) {
+                                auxVal = clamp(evalCellAux3D(sLx, float(sWy), sLz, sWx, sWy, sWz, sCol2d), -1.0, 1.0);
+                            }
+                            float d = (!IS_LOD_SHADER && HAS_CELL_AUX) ? min(coreVal, auxVal) : coreVal;
                             bool nowSolid = (d > 0.0);
                             if (iter == 0) {
                                 coarseInSolid = nowSolid;
@@ -1457,7 +1887,52 @@ public final class WorldShaderAssembler {
 
                     if (useCellGrid) {
                         barrier();
-                    } else if (activeCol && coarseInSolid && WORLD_HEIGHT > coarseSpanStart) {
+                        // Exact 27-neighbor surface-shell check: skip evalCellAux3D (noodle caves) in pure sky
+                        // (~65% of slices) AND deep buried stone in sunlit Overworld (where Pass 2 seals dark caves)!
+                        if (HAS_CELL_AUX) {
+                            bool surfaceShellOnly = IS_LOD_SHADER && HAS_SKYLIGHT && !HAS_CEILING;
+                            for (int iter = 0; iter < loopLimit; iter++) {
+                                int cellSampleIdx = localIdx + iter * 64;
+                                int cy = cellSampleIdx % CELL_SLICES_Y;
+                                int cIdx = cellSampleIdx / CELL_SLICES_Y;
+                                int cx = cIdx % cornersX;
+                                int cz = cIdx / cornersX;
+                                bool nearSolid = false;
+                                bool nearAir = false;
+                                int xLo = max(0, cx - 1);
+                                int xHi = min(cornersX - 1, cx + 1);
+                                int zLo = max(0, cz - 1);
+                                int zHi = min(cornersZ - 1, cz + 1);
+                                int yLo = max(0, cy - 1);
+                                int yHi = min(CELL_SLICES_Y - 1, cy + 1);
+                                for (int nz = zLo; nz <= zHi; nz++) {
+                                    for (int nx = xLo; nx <= xHi; nx++) {
+                                        int nBase = (nz * cornersX + nx) * CELL_SLICES_Y;
+                                        for (int ny = yLo; ny <= yHi; ny++) {
+                                            if (s_cellCore[nBase + ny] > 0.0) {
+                                                nearSolid = true;
+                                            } else {
+                                                nearAir = true;
+                                            }
+                                        }
+                                    }
+                                    if (nearSolid && (!surfaceShellOnly || nearAir)) {
+                                        break;
+                                    }
+                                }
+                                float auxVal = 1.0;
+                                if (nearSolid && (!surfaceShellOnly || nearAir)) {
+                                    int sWx = baseCellX + cx * CELL_X;
+                                    int sWz = baseCellZ + cz * CELL_Z;
+                                    int sWy = MIN_Y + cy * CELL_Y;
+                                    auxVal = clamp(evalCellAux3D(float(sWx - g_originX), float(sWy), float(sWz - g_originZ),
+                                            sWx, sWy, sWz, s_cornerCol2D[cIdx]), -1.0, 1.0);
+                                }
+                                s_cellAux[cellSampleIdx] = auxVal;
+                            }
+                            barrier();
+                        }
+                    } else if (!coarseTopDown && activeCol && coarseInSolid && WORLD_HEIGHT > coarseSpanStart) {
                         if (spanCount < MAX_SOLID_SPANS) {
                             spanBot[spanCount] = coarseSpanStart;
                             spanTop[spanCount] = WORLD_HEIGHT;
@@ -1568,32 +2043,243 @@ public final class WorldShaderAssembler {
                         }
                     }
 
-                    // Compute exact steepness from adjacent columns in the 8x8 workgroup (exact SteepCondition parity)
-                    bool isSteepCol = false;
-                    if (COMPUTE_STEEP && blockStep == 1) {
-                        int myTop = (activeCol && spanCount > 0) ? spanTop[spanCount - 1] : 0;
-                        s_topY[lidX][lidY] = myTop;
-                        barrier();
-                        if (activeCol) {
-                            int hW = s_topY[max(0, lidX - 1)][lidY];
-                            int hE = s_topY[min(7, lidX + 1)][lidY];
-                            int hN = s_topY[lidX][max(0, lidY - 1)];
-                            int hS = s_topY[lidX][min(7, lidY + 1)];
-                            int maxSlope = max(max(abs(myTop - hW), abs(myTop - hE)), max(abs(myTop - hN), abs(myTop - hS)));
-                            isSteepCol = (maxSlope >= 4);
+                    if (coarseTopDown && activeCol) {
+                        if (tdInSolid && tdSpanTop > 0 && spanCount < MAX_SOLID_SPANS) {
+                            spanBot[spanCount] = 0;
+                            spanTop[spanCount] = tdSpanTop;
+                            spanCount++;
+                        }
+                        // Reverse top-down spans into bottom-to-top order to match useCellGrid
+                        for (int ri = 0; ri < spanCount / 2; ri++) {
+                            int rj = spanCount - 1 - ri;
+                            int tb = spanBot[ri]; spanBot[ri] = spanBot[rj]; spanBot[rj] = tb;
+                            int tt = spanTop[ri]; spanTop[ri] = spanTop[rj]; spanTop[rj] = tt;
                         }
                     }
+
+                    // In sunlit dimensions without a ceiling (Overworld), collapse ONLY deep underground cave
+                    // cavities below sea level (SEA_LEVEL_REL - 4); preserve open-air overhangs, arches & floating islands!
+                    if (IS_LOD_SHADER && HAS_SKYLIGHT && !HAS_CEILING && spanCount > 1) {
+                        int mergedCount = 1;
+                        for (int k = 1; k < spanCount; k++) {
+                            if (spanBot[k] < caveCutoffRel) {
+                                spanTop[mergedCount - 1] = spanTop[k];
+                            } else {
+                                spanBot[mergedCount] = spanBot[k];
+                                spanTop[mergedCount] = spanTop[k];
+                                mergedCount++;
+                            }
+                        }
+                        spanCount = mergedCount;
+                    }
+
+                    // Share surface heights across the 8x8 workgroup (used for exact SteepCondition, cliff slope
+                    // suppression on coarse LODs, and upright hillside trunk-height anchoring on fine LODs).
+                    int myTop = (activeCol && spanCount > 0) ? spanTop[spanCount - 1] : 0;
+                    s_topY[lidX][lidY] = myTop;
+                    barrier();
+
+                    int colMaxSlope = 0;
+                    int colMaxDrop = 6;
+                    bool isInteriorWg = (lidX > 0 && lidX < 7 && lidY > 0 && lidY < 7);
+                    bool isSteepCol = false;
+                    int prelimSurface = 0;
+                    int surfaceDepth = 0;
+                    float surfaceSecondary = 0.0;
+                    uint spanBiomes[MAX_SOLID_SPANS + 1];
+                    const int MAX_TOTAL_SEGS = 32;
+                    int allSegBot[32];
+                    int allSegTop[32];
+                    uint allSegBlk[32];
+                    int spanSegStart[MAX_SOLID_SPANS];
+                    int spanSegEnd[MAX_SOLID_SPANS];
+                    int totalSegs = 0;
+                    uint packedTopMeta = 0u;
+
+                    if (activeCol) {
+                        int hW = s_topY[max(0, lidX - 1)][lidY];
+                        int hE = s_topY[min(7, lidX + 1)][lidY];
+                        int hN = s_topY[lidX][max(0, lidY - 1)];
+                        int hS = s_topY[lidX][min(7, lidY + 1)];
+                        colMaxSlope = max(max(abs(myTop - hW), abs(myTop - hE)), max(abs(myTop - hN), abs(myTop - hS)));
+                        if (isInteriorWg) {
+                            colMaxDrop = max(max(myTop - hW, myTop - hE), max(myTop - hN, myTop - hS));
+                        }
+                        isSteepCol = COMPUTE_STEEP && (blockStep == 1) && (colMaxSlope >= 4);
+
+                        prelimSurface = int(floor(col2d.prelimSurface));
+                        if (spanCount > 0) {
+                            surfaceDepth = evalSurfaceDepth(lx, lz, wx, wz);
+                            surfaceSecondary = evalSurfaceSecondary(lx, lz);
+                        }
+
+                        // Base biome + per-span biomes evaluated via a SINGLE classifyBiome call site
+                        // at exact Minecraft quart coordinates (QuartPos.toBlock(qx, qy, qz)), skipping
+                        // duplicate evaluations when consecutive samples land on the same quart Y.
+                        int qxBlk = floorDiv(wx, 4) * 4;
+                        int qzBlk = floorDiv(wz, 4) * 4;
+                        float qlx = float(qxBlk - g_originX);
+                        float qlz = float(qzBlk - g_originZ);
+                        int refY = clamp(max(prelimSurface, SEA_LEVEL), MIN_Y, MIN_Y + WORLD_HEIGHT - 1);
+                        int prevQSampleY = -2147483648;
+                        uint prevBiome = 0u;
+                        for (int bi = 0; bi <= spanCount; bi++) {
+                            int sampleY = (bi == spanCount) ? refY : (MIN_Y + spanTop[bi] - 1);
+                            int qSampleY = clamp(floorDiv(sampleY, 4) * 4, MIN_Y, MIN_Y + WORLD_HEIGHT - 4);
+                            if (qSampleY == prevQSampleY) {
+                                spanBiomes[bi] = prevBiome;
+                            } else {
+                                float sampleDepth = evalDepth3D(qlx, float(qSampleY), qlz, qxBlk, qSampleY, qzBlk, biomeCol2d);
+                                prevBiome = classifyBiome(qxBlk, qSampleY, qzBlk, biomeCol2d.temperature, biomeCol2d.vegetation,
+                                        biomeCol2d.continents, biomeCol2d.erosion, sampleDepth, biomeCol2d.ridges);
+                                prevQSampleY = qSampleY;
+                                spanBiomes[bi] = prevBiome;
+                            }
+                        }
+
+                        // Pre-evaluate ALL solid span materials via ONE SINGLE evalMaterialBlock call site
+                        // BEFORE barrier() (cuts driver SPIR-V inliner CFG size in half -> ~2-4x faster compile!).
+                        for (int s = spanCount - 1; s >= 0; s--) {
+                            spanSegStart[s] = totalSegs;
+                            int sTop = spanTop[s];
+                            int sBot = spanBot[s];
+                            uint spanBiome = spanBiomes[s];
+                            int waterH = (ENABLE_FLUID && sTop < SEA_LEVEL_REL) ? SEA_LEVEL : -2147483648;
+                            int spanH = sTop - sBot;
+
+                            bool fastBuriedCap = IS_LOD_SHADER && HAS_SKYLIGHT && !HAS_CEILING && isInteriorWg && (spanCount == 1);
+                            int maxCapForSpan = (s == spanCount - 1) ? 6 : 2;
+                            int capDepth = fastBuriedCap ? min(spanH, clamp(colMaxDrop + 1, 1, 6)) : min(spanH, maxCapForSpan);
+                            int capBottomRel = sTop - capDepth;
+
+                            int locBot[9];
+                            int locTop[9];
+                            int locSampleRel[9];
+                            int locCnt = 0;
+                            for (int d = 0; d < capDepth; d++) {
+                                int yRel = sTop - 1 - d;
+                                locBot[locCnt] = yRel;
+                                locTop[locCnt] = yRel + 1;
+                                locSampleRel[locCnt] = yRel;
+                                locCnt++;
+                            }
+                            if (capBottomRel > sBot) {
+                                if (fastBuriedCap && colMaxDrop < capDepth) {
+                                    locBot[locCnt] = sBot;
+                                    locTop[locCnt] = capBottomRel;
+                                    locSampleRel[locCnt] = -1;
+                                    locCnt++;
+                                } else {
+                                    int remTop = capBottomRel;
+                                    int zeroRel = clamp(-MIN_Y, sBot, remTop);
+                                    if (remTop > zeroRel) {
+                                        locBot[locCnt] = zeroRel;
+                                        locTop[locCnt] = remTop;
+                                        locSampleRel[locCnt] = (remTop + zeroRel) / 2;
+                                        locCnt++;
+                                        remTop = zeroRel;
+                                    }
+                                    int bedrockTop = min(remTop, sBot + 1);
+                                    if (remTop > bedrockTop) {
+                                        locBot[locCnt] = bedrockTop;
+                                        locTop[locCnt] = remTop;
+                                        locSampleRel[locCnt] = (remTop + bedrockTop) / 2;
+                                        locCnt++;
+                                        remTop = bedrockTop;
+                                    }
+                                    if (remTop > sBot) {
+                                        locBot[locCnt] = sBot;
+                                        locTop[locCnt] = remTop;
+                                        locSampleRel[locCnt] = sBot;
+                                        locCnt++;
+                                    }
+                                }
+                            }
+
+                            // Reserve at least 1 segment slot for each remaining lower span (0..s-1)
+                            // so no span ever overflows into an adjacent span or leaves a vertical gap.
+                            int maxSegsForSpan = MAX_TOTAL_SEGS - s;
+                            for (int k = 0; k < locCnt; k++) {
+                                if (totalSegs >= maxSegsForSpan) {
+                                    if (totalSegs > spanSegStart[s]) {
+                                        allSegBot[totalSegs - 1] = sBot;
+                                    }
+                                    break;
+                                }
+                                int sampleRel = locSampleRel[k];
+                                uint blkVal;
+                                if (sampleRel < 0) {
+                                    blkVal = 2u; // BLOCK_ID_FALLBACK_SOLID (buried stone, never exposed)
+                                } else {
+                                    int wy = MIN_Y + sampleRel;
+                                    int stoneAbove = sTop - sampleRel;
+                                    int stoneBelow = (sampleRel - sBot) + 1;
+                                    blkVal = evalMaterialBlock(
+                                            lx, lz, wx, wy, wz,
+                                            spanBiome, stoneAbove, stoneBelow,
+                                            waterH, surfaceDepth, surfaceSecondary, prelimSurface, isSteepCol);
+                                }
+                                allSegBot[totalSegs] = (totalSegs + 1 >= maxSegsForSpan) ? sBot : locBot[k];
+                                allSegTop[totalSegs] = locTop[k];
+                                allSegBlk[totalSegs] = blkVal;
+                                totalSegs++;
+                                if (allSegBot[totalSegs - 1] <= sBot) {
+                                    break;
+                                }
+                            }
+                            spanSegEnd[s] = totalSegs;
+                        }
+
+                        if (spanCount > 0 && spanSegEnd[spanCount - 1] > spanSegStart[spanCount - 1]) {
+                            int topS = spanCount - 1;
+                            uint tSoil = getSoilKind(allSegBlk[spanSegStart[topS]]);
+                            packedTopMeta = (tSoil << 24u) | (uint(min(colMaxSlope, 255)) << 16u) | (spanBiomes[topS] & 0xFFFFu);
+                        }
+                    }
+
+                    s_topMeta[lidX][lidY] = packedTopMeta;
+                    if (localIdx == 0) {
+                        s_wgBergMask = 0u;
+                        s_wgDiskMask = 0u;
+                        s_wgSpikeMask = 0u;
+                        s_wgTreeMask = 0u;
+                        s_detBergCnt = 0u;
+                        s_detDiskCnt = 0u;
+                        s_detSpikeCnt = 0u;
+                        s_detTreeCnt = 0u;
+                    }
+                    barrier();
+
+                    // Gather workgroup-wide biome feature masks (zero RNG work in biomes without those features!)
+                    if (IS_LOD_SHADER && activeCol && blockStep <= 4) {
+                        uint wgSkyB = spanBiomes[spanCount];
+                        uint wgTopB = (spanCount > 0) ? spanBiomes[spanCount - 1] : wgSkyB;
+                        uint bMask = getBiomeDetBergMask(wgSkyB);
+                        uint dMask = getBiomeDetDiskMask(wgTopB);
+                        if (bMask != 0u) atomicOr(s_wgBergMask, bMask);
+                        if (dMask != 0u) atomicOr(s_wgDiskMask, dMask);
+                        if (blockStep <= 2) {
+                            uint sMask = getBiomeDetSpikeMask(wgTopB);
+                            uint tMask = getBiomeDetTreeMask(wgTopB);
+                            if (sMask != 0u) atomicOr(s_wgSpikeMask, sMask);
+                            if (tMask != 0u) atomicOr(s_wgTreeMask, tMask);
+                        }
+                    }
+                    barrier();
+
+                    bool enableTreesWg = IS_LOD_SHADER && (((params.featureFlags & 1) != 0) ? ((params.featureFlags & 2) != 0) : ENABLE_TREES);
+                    bool enableIceWg = IS_LOD_SHADER && (((params.featureFlags & 1) != 0) ? ((params.featureFlags & 8) != 0) : ENABLE_TREES);
+                    if (IS_LOD_SHADER && blockStep <= 4) {
+                        populateDeterministicFeatures(wgOriginX, wgOriginZ, blockStep, localIdx, enableTreesWg, enableIceWg);
+                    }
+                    barrier();
 
                     if (!activeCol) {
                         return;
                     }
 
-                    int prelimSurface = int(floor(col2d.prelimSurface));
-                    int surfaceDepth = evalSurfaceDepth(lx, lz, wx, wz);
-                    float surfaceSecondary = evalSurfaceSecondary(lx, lz);
-
-                    // 3. Top-down RLE emission with biomes, MaterialRules, sea-level fluids, and lighting
-                    int colLinearIdx = (tileIdx * params.gridWidth + colX) * params.gridWidth + colZ;
+                    // 3. Top-down RLE emission (coalesced colZ * gridWidth + colX layout for adjacent warp lanes!)
+                    int colLinearIdx = (tileIdx * params.gridWidth + colZ) * params.gridWidth + colX;
                     RunWriter writer;
                     writer.outBase = colLinearIdx * INTS_PER_COL;
                     writer.count = 0;
@@ -1603,22 +2289,6 @@ public final class WorldShaderAssembler {
                     writer.lastBiome = 0u;
                     writer.lastSky = 0u;
                     writer.lastBlkLight = 0u;
-
-                    // Base biome + per-span biomes evaluated via a SINGLE classifyBiome call site
-                    // at exact Minecraft quart coordinates (QuartPos.toBlock(qx, qy, qz))
-                    int qxBlk = floorDiv(wx, 4) * 4;
-                    int qzBlk = floorDiv(wz, 4) * 4;
-                    float qlx = float(qxBlk - g_originX);
-                    float qlz = float(qzBlk - g_originZ);
-                    int refY = clamp(max(prelimSurface, SEA_LEVEL), MIN_Y, MIN_Y + WORLD_HEIGHT - 1);
-                    uint spanBiomes[MAX_SOLID_SPANS + 1];
-                    for (int bi = 0; bi <= spanCount; bi++) {
-                        int sampleY = (bi == spanCount) ? refY : (MIN_Y + spanTop[bi] - 1);
-                        int qSampleY = clamp(floorDiv(sampleY, 4) * 4, MIN_Y, MIN_Y + WORLD_HEIGHT - 4);
-                        float sampleDepth = evalDepth3D(qlx, float(qSampleY), qlz, qxBlk, qSampleY, qzBlk, biomeCol2d);
-                        spanBiomes[bi] = classifyBiome(qxBlk, qSampleY, qzBlk, biomeCol2d.temperature, biomeCol2d.vegetation,
-                                biomeCol2d.continents, biomeCol2d.erosion, sampleDepth, biomeCol2d.ridges);
-                    }
                     uint skyBiome = spanBiomes[spanCount];
 
                     int cursorRel = WORLD_HEIGHT;
@@ -1628,84 +2298,59 @@ public final class WorldShaderAssembler {
                         int sTop = spanTop[s];
                         int sBot = spanBot[s];
                         uint spanBiome = spanBiomes[s];
+                        int segBegin = spanSegStart[s];
+                        int segEnd = spanSegEnd[s];
 
-                        int waterH = (ENABLE_FLUID && sTop < SEA_LEVEL_REL) ? SEA_LEVEL : -2147483648;
-                        int spanH = sTop - sBot;
-
-                        // Build compact list of (segBot, segTop, sampleRelY) segments for this solid span
-                        // so evalMaterialBlock has a SINGLE call site (avoids SPIR-V inliner code bloat)
-                        int segBot[9];
-                        int segTop[9];
-                        int segSampleRel[9];
-                        uint segBlk[9];
-                        int segCount = 0;
-
-                        int capDepth = min(spanH, 6);
-                        int capBottomRel = sTop - capDepth;
-                        for (int d = 0; d < capDepth; d++) {
-                            int yRel = sTop - 1 - d;
-                            segBot[segCount] = yRel;
-                            segTop[segCount] = yRel + 1;
-                            segSampleRel[segCount] = yRel;
-                            segCount++;
+                        // Apply deterministic vanilla DiskFeature patches (sand/gravel/clay seabeds, ice_patch, disk_grass)
+                        if (IS_LOD_SHADER && !seenSolid && blockStep <= 4 && s_detDiskCnt > 0u) {
+                            bool colUnderwater = ENABLE_FLUID && !FLUID_IS_LAVA && (sTop < SEA_LEVEL_REL);
+                            applyDetDisks(wx, wz, spanBiome, sTop, colUnderwater,
+                                    segBegin, segEnd, allSegBot, allSegTop, allSegBlk);
                         }
 
-                        if (capBottomRel > sBot) {
-                            int remTop = capBottomRel;
-                            int zeroRel = clamp(-MIN_Y, sBot, remTop);
-                            if (remTop > zeroRel) {
-                                segBot[segCount] = zeroRel;
-                                segTop[segCount] = remTop;
-                                segSampleRel[segCount] = (remTop + zeroRel) / 2;
-                                segCount++;
-                                remTop = zeroRel;
-                            }
-                            int bedrockTop = min(remTop, sBot + 1);
-                            if (remTop > bedrockTop) {
-                                segBot[segCount] = bedrockTop;
-                                segTop[segCount] = remTop;
-                                segSampleRel[segCount] = (remTop + bedrockTop) / 2;
-                                segCount++;
-                                remTop = bedrockTop;
-                            }
-                            if (remTop > sBot) {
-                                segBot[segCount] = sBot;
-                                segTop[segCount] = remTop;
-                                segSampleRel[segCount] = sBot;
-                                segCount++;
-                            }
-                        }
-
-                        for (int k = 0; k < segCount; k++) {
-                            int sampleRel = segSampleRel[k];
-                            int wy = MIN_Y + sampleRel;
-                            int stoneAbove = sTop - sampleRel;
-                            int stoneBelow = (sampleRel - sBot) + 1;
-                            segBlk[k] = evalMaterialBlock(
-                                    lx, lz, wx, wy, wz,
-                                    spanBiome, stoneAbove, stoneBelow,
-                                    waterH, surfaceDepth, surfaceSecondary, prelimSurface, isSteepCol);
-                        }
-
-                        uint topBlk = (segCount > 0) ? segBlk[0] : 0u;
+                        uint topBlk = (segEnd > segBegin) ? allSegBlk[segBegin] : 0u;
                         uint soilKind = getSoilKind(topBlk);
                         uint topSolidSky = 0u;
                         uint topSolidBlk = 0u;
                         bool enableTreesNow = ((params.featureFlags & 1) != 0) ? ((params.featureFlags & 2) != 0) : ENABLE_TREES;
                         bool enableSnowNow = ((params.featureFlags & 1) != 0) ? ((params.featureFlags & 4) != 0) : ENABLE_SNOW_ICE;
                         bool enableIceFeatNow = ((params.featureFlags & 1) != 0) ? ((params.featureFlags & 8) != 0) : ENABLE_TREES;
+                        bool enableFoliageNow = IS_LOD_SHADER && (((params.featureFlags & 1) != 0) ? ((params.featureFlags & 16) != 0) : ENABLE_FOLIAGE);
 
-                        // Emit air, sea-level fluid/ice, snow layer, and procedural trees strictly top-down above sTop
+                        // Emit air, sea-level fluid/ice, snow layer, and deterministic/procedural features top-down above sTop
                         if (cursorRel > sTop) {
-                            uint airSky = (HAS_SKYLIGHT && !seenSolid) ? 15u : 0u;
+                            // Open air beneath overhangs/floating islands gets shaded sky light (10u), NEVER 0u,
+                            // so Pass 2 never fills open-air undersides with stone!
+                            uint airSky = HAS_SKYLIGHT ? (!seenSolid ? 15u : (HAS_CEILING ? 0u : 10u)) : 0u;
                             if (ENABLE_FLUID && sTop < SEA_LEVEL_REL) {
                                 int fluidTop = min(cursorRel, SEA_LEVEL_REL);
                                 int waterDepth = max(0, fluidTop - sTop);
                                 bool allowBerg = !FLUID_IS_LAVA && enableIceFeatNow && HAS_SKYLIGHT && !seenSolid
                                         && fluidTop == SEA_LEVEL_REL && cursorRel > fluidTop;
-                                IcebergCol berg = allowBerg
-                                        ? evalIceberg(wx, wz, blockStep, skyBiome, waterDepth, cursorRel - fluidTop)
-                                        : IcebergCol(false, 0, 0, 0, 0u, 0u);
+                                IcebergCol berg = IcebergCol(false, 0, 0, 0, 0u, 0u);
+                                if (allowBerg) {
+                                    if (HAS_FROZEN_OCEAN_EXT) {
+                                        // 1. Primary vanilla SurfaceExtensions.extendFrozenOcean icebergs (exact at all detail levels!)
+                                        berg = evalSurfaceIceberg(lx, lz, wx, wz, skyBiome, waterDepth, cursorRel - fluidTop);
+                                        // 2. Secondary deterministic vanilla IcebergFeature (packed & blue ice) on Rings 0..2
+                                        if (blockStep <= 4 && getBiomeDetBergMask(skyBiome) != 0u) {
+                                            IcebergCol featBerg = evalDetIceberg(wx, wz, skyBiome, waterDepth, cursorRel - fluidTop);
+                                            if (featBerg.hit) {
+                                                if (!berg.hit || featBerg.aboveH > berg.aboveH) {
+                                                    int mergedKeel = berg.hit ? max(berg.keelD, featBerg.keelD) : featBerg.keelD;
+                                                    berg = featBerg;
+                                                    berg.keelD = mergedKeel;
+                                                } else {
+                                                    berg.keelD = max(berg.keelD, featBerg.keelD);
+                                                }
+                                            }
+                                        }
+                                    } else if (blockStep <= 4 && getBiomeDetBergMask(skyBiome) != 0u) {
+                                        berg = evalDetIceberg(wx, wz, skyBiome, waterDepth, cursorRel - fluidTop);
+                                    } else {
+                                        berg = evalIceberg(wx, wz, blockStep, skyBiome, waterDepth, cursorRel - fluidTop);
+                                    }
+                                }
                                 if (berg.hit) {
                                     int bergTopRel = fluidTop + berg.aboveH;
                                     int bergBotRel = max(sTop, fluidTop - berg.keelD);
@@ -1729,32 +2374,121 @@ public final class WorldShaderAssembler {
                                     if (cursorRel > fluidTop) {
                                         emitRun(writer, fluidTop, cursorRel, BLOCK_AIR, skyBiome, airSky, 0u);
                                     }
-                                    if (!FLUID_IS_LAVA && enableSnowNow && HAS_SKYLIGHT && !seenSolid
+                                    bool frozeSurface = !FLUID_IS_LAVA && enableSnowNow && HAS_SKYLIGHT && !seenSolid
                                             && fluidTop == SEA_LEVEL_REL && fluidTop > sTop
-                                            && isColdEnoughToSnow(lx, lz, skyBiome, SEA_LEVEL)) {
+                                            && isColdEnoughToSnow(lx, lz, skyBiome, SEA_LEVEL);
+                                    int waterUpperTop = fluidTop;
+                                    uint waterSky = (!FLUID_IS_LAVA && HAS_SKYLIGHT) ? (!seenSolid ? 15u : (HAS_CEILING ? 0u : 10u)) : 0u;
+                                    uint waterBlk = FLUID_IS_LAVA ? 15u : 0u;
+                                    if (frozeSurface) {
                                         emitRun(writer, fluidTop - 1, fluidTop, BLOCK_ICE, skyBiome, 15u, 0u);
-                                        if (fluidTop - 1 > sTop) {
-                                            emitRun(writer, sTop, fluidTop - 1, BLOCK_FLUID, skyBiome, 14u, 0u);
-                                        }
-                                    } else {
-                                        uint fluidSky = (!FLUID_IS_LAVA && HAS_SKYLIGHT && !seenSolid) ? 15u : 0u;
-                                        uint fluidBlk = FLUID_IS_LAVA ? 15u : 0u;
-                                        emitRun(writer, sTop, fluidTop, BLOCK_FLUID, skyBiome, fluidSky, fluidBlk);
+                                        waterUpperTop = fluidTop - 1;
+                                        waterSky = 14u;
                                     }
-                                    topSolidSky = (!FLUID_IS_LAVA && HAS_SKYLIGHT && !seenSolid)
-                                            ? uint(max(0, 15 - waterDepth)) : 0u;
+
+                                    // Underwater seagrass, tall seagrass, kelp forests & warm-ocean coral mounds (Detail 0..2)
+                                    // Emits natural seabed vegetation so DH tints seabeds identically to real ocean chunks!
+                                    uint aqBlk = 0u;
+                                    uint aqTipBlk = 0u;
+                                    int aqH = 0;
+                                    int availAqH = waterUpperTop - sTop - 1; // keep >= 1 block of water above vegetation
+                                    if (!FLUID_IS_LAVA && enableFoliageNow && HAS_SKYLIGHT && !seenSolid
+                                            && blockStep <= 4 && availAqH >= 1) {
+                                        uint aqCfg = getBiomeAquaticCfg(spanBiome);
+                                        if (aqCfg != 0u) {
+                                            uint sgChance = aqCfg & 0xFFu;
+                                            uint tallChance = (aqCfg >> 8u) & 0xFFu;
+                                            uint kelpChance = (aqCfg >> 16u) & 0xFFu;
+                                            uint aqFlags = (aqCfg >> 24u) & 0xFFu;
+                                            uint aqSalt = (uint(permBuf.perms[0]) * 2654435761u) ^ 0x5EA64A55u;
+                                            uint reefH = hashU32(floorDiv(wx, 12), floorDiv(wz, 12), aqSalt ^ 0xC04A1u);
+                                            uint patchH = hashU32(floorDiv(wx, 8), floorDiv(wz, 8), aqSalt ^ 0xCE19u);
+                                            uint cellH = hashU32(wx, wz, aqSalt ^ 0x3A91u);
+
+                                            // 1. Warm Ocean coral mounds (solid colorful coral blocks)
+                                            if ((aqFlags & 1u) != 0u && availAqH >= 3 && (reefH & 7u) == 0u) {
+                                                uint coralRoll = cellH & 0xFFu;
+                                                if (coralRoll < 96u) {
+                                                    uint colorIdx = ((reefH >> 4u) + ((cellH >> 16u) & 1u)) % 5u;
+                                                    aqBlk = BLOCK_CORALS[colorIdx];
+                                                    aqH = min(availAqH, 1 + int((cellH >> 8u) % 3u));
+                                                }
+                                            }
+                                            // 2. Vanilla kelp_cold / kelp_warm: NoiseBasedCountPlacement(BIOME_INFO_NOISE / 80.0),
+                                            //    exact 1..10 block height (0..9 kelp_plant + 1 kelp tip, clamped to waterDepth - 1)
+                                            if (aqH == 0 && kelpChance > 0u && BLOCK_KELP != 0u) {
+                                                float kn = evalKelpDensityNoise(lx, lz);
+                                                if (kn > 0.0) {
+                                                    uint effKelp = min(220u, uint(round(kn * float(kelpChance) * 2.4)));
+                                                    if ((cellH & 0xFFu) < effKelp) {
+                                                        int rawKelpH = 1 + int((cellH >> 8u) % 10u); // exact vanilla uniform(0..9) + 1
+                                                        aqH = min(availAqH, rawKelpH);
+                                                        aqBlk = (aqH > 1 && BLOCK_KELP_PLANT != 0u) ? BLOCK_KELP_PLANT : BLOCK_KELP;
+                                                        aqTipBlk = (aqH > 1 && BLOCK_KELP_PLANT != 0u) ? BLOCK_KELP : 0u;
+                                                    }
+                                                }
+                                            }
+                                            // 3. Seagrass & Tall Seagrass meadows (gives DH rich green seabed tint!)
+                                            if (aqH == 0 && sgChance > 0u && BLOCK_SEAGRASS != 0u) {
+                                                bool sgCluster = ((patchH & 3u) != 3u);
+                                                uint effSg = sgCluster ? sgChance : (sgChance >> 2u);
+                                                if (((cellH >> 8u) & 0xFFu) < effSg) {
+                                                    bool makeTall = (availAqH >= 2) && (BLOCK_TALL_SEAGRASS != 0u)
+                                                            && (((cellH >> 16u) & 0xFFu) < tallChance);
+                                                    aqBlk = makeTall ? BLOCK_TALL_SEAGRASS : BLOCK_SEAGRASS;
+                                                    aqH = makeTall ? 2 : 1;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (aqH > 0 && aqBlk != 0u) {
+                                        int aqTop = sTop + aqH;
+                                        if (waterUpperTop > aqTop) {
+                                            emitRun(writer, aqTop, waterUpperTop, BLOCK_FLUID, skyBiome, waterSky, waterBlk);
+                                        }
+                                        uint aqSky = uint(max(0, 15 - (fluidTop - aqTop)));
+                                        if (aqTipBlk != 0u && aqH > 1) {
+                                            emitRun(writer, aqTop - 1, aqTop, aqTipBlk, spanBiome, aqSky, 0u);
+                                            uint stalkSky = uint(max(0, int(aqSky) - 1));
+                                            emitRun(writer, sTop, aqTop - 1, aqBlk, spanBiome, stalkSky, 0u);
+                                        } else {
+                                            emitRun(writer, sTop, aqTop, aqBlk, spanBiome, aqSky, 0u);
+                                        }
+                                    } else if (waterUpperTop > sTop) {
+                                        emitRun(writer, sTop, waterUpperTop, BLOCK_FLUID, skyBiome, waterSky, waterBlk);
+                                    }
+                                    topSolidSky = (!FLUID_IS_LAVA && HAS_SKYLIGHT)
+                                            ? uint(max(0, (!seenSolid ? 15 : (HAS_CEILING ? 0 : 10)) - waterDepth)) : 0u;
                                     topSolidBlk = FLUID_IS_LAVA ? 15u : 0u;
                                 }
                             } else {
                                 bool allowTree = (enableTreesNow || enableIceFeatNow) && (!seenSolid || HAS_CEILING) && (cursorRel - sTop >= 4);
-                                TreeColumn tc = allowTree
-                                        ? evalProceduralTree(wx, wz, blockStep, spanBiome, soilKind, cursorRel - sTop, enableIceFeatNow)
-                                        : TreeColumn(false, 0, 0, 0, 0u, 0u, false, false);
-                                if (tc.hit && !enableTreesNow && (getBiomeTreeCfg(spanBiome).x != 11u)) {
-                                    tc.hit = false;
+                                bool isCeilingSpan = HAS_CEILING || seenSolid;
+                                TreeColumn tc = TreeColumn(false, 0, 0, 0, 0u, 0u, false, false);
+                                if (allowTree) {
+                                    if (!isCeilingSpan && blockStep <= 2 && enableIceFeatNow && getBiomeDetSpikeMask(spanBiome) != 0u) {
+                                        tc = evalDetSpike(wx, wz, wgOriginX, wgOriginZ, blockStep,
+                                                spanBiome, soilKind, sTop, cursorRel);
+                                    } else if (!isCeilingSpan && blockStep <= 2 && enableTreesNow && getBiomeDetTreeMask(spanBiome) != 0u) {
+                                        tc = evalDetTree(wx, wz, wgOriginX, wgOriginZ, blockStep,
+                                                spanBiome, soilKind, sTop, cursorRel, colMaxSlope);
+                                    } else {
+                                        tc = evalProceduralTree(wx, wz, wgOriginX, wgOriginZ, blockStep,
+                                                spanBiome, soilKind, sTop, cursorRel, colMaxSlope, enableIceFeatNow, isCeilingSpan);
+                                        if (tc.hit && !enableTreesNow && (getBiomeTreeCfg(spanBiome).x != 11u)) {
+                                            tc.hit = false;
+                                        }
+                                    }
                                 }
                                 if (tc.hit) {
-                                    int featTopRel = sTop + max(tc.trunkTop, tc.leafTop);
+                                    bool hasLeaves = (tc.leafTopRel > tc.leafBotRel) && (tc.leafTopRel > sTop);
+                                    int clampedLeafTop = hasLeaves ? min(cursorRel, tc.leafTopRel) : sTop;
+                                    int clampedLeafBot = hasLeaves ? max(sTop, tc.leafBotRel) : sTop;
+                                    hasLeaves = (clampedLeafTop > clampedLeafBot);
+                                    int clampedTrunkTop = min(cursorRel, max(sTop, tc.trunkTopRel));
+
+                                    int featTopRel = max(clampedTrunkTop, hasLeaves ? clampedLeafTop : sTop);
                                     bool snowOnTree = enableSnowNow && HAS_SKYLIGHT && !seenSolid
                                             && tc.canHoldSnow && (featTopRel < cursorRel)
                                             && shouldSnowAt(lx, lz, spanBiome, MIN_Y + featTopRel);
@@ -1766,24 +2500,36 @@ public final class WorldShaderAssembler {
                                     if (snowOnTree) {
                                         emitRun(writer, featTopRel, topEmitRel, BLOCK_SNOW, spanBiome, 15u, 0u);
                                     }
-                                    if (tc.leafTop > tc.leafBot) {
+                                    // Emit trunk/leaves/under-air strictly top-down with zero overlap or gap
+                                    int treeCursor = featTopRel;
+                                    if (hasLeaves) {
+                                        if (clampedTrunkTop > clampedLeafTop) {
+                                            uint topTrunkSky = (HAS_SKYLIGHT && !seenSolid) ? 15u : 0u;
+                                            emitRun(writer, clampedLeafTop, clampedTrunkTop,
+                                                    tc.trunkBlk, spanBiome, topTrunkSky, getBlockLightEmission(tc.trunkBlk));
+                                            treeCursor = clampedLeafTop;
+                                        }
                                         uint leafSky = (HAS_SKYLIGHT && !seenSolid) ? 15u : 0u;
-                                        emitRun(writer, sTop + tc.leafBot, sTop + tc.leafTop,
+                                        emitRun(writer, clampedLeafBot, treeCursor,
                                                 tc.leafBlk, spanBiome, leafSky, getBlockLightEmission(tc.leafBlk));
+                                        treeCursor = clampedLeafBot;
                                     }
-                                    if (tc.trunkTop > 0) {
-                                        if (tc.leafTop > tc.leafBot && tc.leafBot > tc.trunkTop) {
+                                    if (clampedTrunkTop > sTop && treeCursor > sTop) {
+                                        int trunkTop = min(treeCursor, clampedTrunkTop);
+                                        if (treeCursor > trunkTop) {
                                             uint gapSky = (HAS_SKYLIGHT && !seenSolid) ? 11u : 0u;
-                                            emitRun(writer, sTop + tc.trunkTop, sTop + tc.leafBot,
+                                            emitRun(writer, trunkTop, treeCursor,
                                                     BLOCK_AIR, spanBiome, gapSky, 0u);
                                         }
                                         uint trunkSky = (HAS_SKYLIGHT && !seenSolid)
                                                 ? (tc.shadesGround ? 11u : 15u) : 0u;
-                                        emitRun(writer, sTop, sTop + tc.trunkTop,
+                                        emitRun(writer, sTop, trunkTop,
                                                 tc.trunkBlk, spanBiome, trunkSky, getBlockLightEmission(tc.trunkBlk));
-                                    } else if (tc.leafTop > tc.leafBot && tc.leafBot > 0) {
+                                        treeCursor = sTop;
+                                    }
+                                    if (treeCursor > sTop) {
                                         uint underSky = (HAS_SKYLIGHT && !seenSolid) ? 10u : 0u;
-                                        emitRun(writer, sTop, sTop + tc.leafBot, BLOCK_AIR, spanBiome, underSky, 0u);
+                                        emitRun(writer, sTop, treeCursor, BLOCK_AIR, spanBiome, underSky, 0u);
                                     }
                                     topSolidSky = (HAS_SKYLIGHT && !seenSolid)
                                             ? (tc.shadesGround ? 10u : 15u) : 0u;
@@ -1799,9 +2545,82 @@ public final class WorldShaderAssembler {
                                         }
                                         emitRun(writer, sTop, sTop + 1, BLOCK_SNOW, spanBiome, 15u, 0u);
                                     } else {
-                                        emitRun(writer, sTop, cursorRel, BLOCK_AIR, skyBiome, airSky, 0u);
+                                        // Procedural surface foliage (bamboo stalks, grass, ferns, flowers, berry bushes, riverbank reeds)
+                                        uint folBlk = 0u;
+                                        int folH = 0;
+                                        int availH = cursorRel - sTop;
+                                        if (enableFoliageNow && availH >= 1 && (!seenSolid || HAS_CEILING) && colMaxSlope <= 3) {
+                                            uvec4 fcfg = getBiomeFoliageCfg(spanBiome);
+                                            uint fStyle = fcfg.x;
+                                            uint seedSaltF = (uint(permBuf.perms[0]) * 2654435761u) ^ 0x6C8E9CF5u;
+                                            if (fStyle == 2u && blockStep <= 2 && soilKind == 1u && availH >= 4) {
+                                                // Bamboo jungle stalks (natural dense patches visible in Rings 0 & 1!)
+                                                int bx = floorDiv(wx, blockStep);
+                                                int bz = floorDiv(wz, blockStep);
+                                                uint patchH = hashU32(floorDiv(wx, 8), floorDiv(wz, 8), seedSaltF ^ 0xB4B00u);
+                                                uint cellH = hashU32(bx, bz, seedSaltF ^ 0x13579u);
+                                                uint bThresh = ((patchH & 3u) != 0u) ? ((fcfg.y >> 16u) & 0xFFu) : 14u;
+                                                if ((cellH & 0xFFu) < bThresh) {
+                                                    folBlk = fcfg.z & 0xFFFFu; // minecraft:bamboo
+                                                    folH = min(availH, 6 + int((cellH >> 8u) % 8u));
+                                                }
+                                            }
+                                            if (folH == 0 && blockStep == 1) {
+                                                // Occasional riverbank sugar cane at water level
+                                                if (ENABLE_FLUID && !FLUID_IS_LAVA && sTop >= SEA_LEVEL_REL && sTop <= SEA_LEVEL_REL + 1
+                                                        && (soilKind == 1u || soilKind == 2u) && availH >= 3 && colMaxSlope <= 1) {
+                                                    uint canePatch = hashU32(floorDiv(wx, 4), floorDiv(wz, 4), seedSaltF ^ 0xCA4E1u);
+                                                    uint caneCell = hashU32(wx, wz, seedSaltF ^ 0xCA4E2u);
+                                                    if ((canePatch & 7u) == 0u && (caneCell & 15u) == 0u) {
+                                                        folBlk = BLOCK_SUGAR_CANE;
+                                                        folH = min(availH, 2 + int((caneCell >> 8u) & 1u));
+                                                    }
+                                                }
+                                                if (folH == 0 && fStyle != 0u) {
+                                                    bool soilOk = (fStyle == 4u) ? (soilKind == 2u)
+                                                                : (fStyle == 5u) ? (soilKind == 4u || soilKind == 5u)
+                                                                : (soilKind == 1u);
+                                                    if (soilOk) {
+                                                        uint pHash = hashU32(floorDiv(wx, 4), floorDiv(wz, 4), seedSaltF ^ 0xF011Au);
+                                                        uint cHash = hashU32(wx, wz, seedSaltF ^ 0x7A93Du);
+                                                        uint r = cHash & 0xFFu;
+                                                        uint fChance = (fcfg.y >> 8u) & 0xFFu;
+                                                        uint gChance = fcfg.y & 0xFFu;
+                                                        // Cluster modulation for natural meadows & flower patches
+                                                        bool flowerCluster = ((pHash & 3u) == 0u);
+                                                        bool grassCluster = ((pHash & 3u) != 3u);
+                                                        uint effFlower = flowerCluster ? fChance : (fChance >> 2u);
+                                                        uint effGrass = grassCluster ? gChance : (gChance >> 2u);
+                                                        if (r < effFlower) {
+                                                            folBlk = (((cHash >> 8u) & 1u) == 0u) ? (fcfg.w & 0xFFFFu) : (fcfg.w >> 16u);
+                                                            folH = 1;
+                                                        } else if (r < effFlower + effGrass) {
+                                                            uint tChance = (fcfg.y >> 16u) & 0xFFu;
+                                                            bool makeTall = (fStyle == 1u || fStyle == 3u) && availH >= 2 && (((cHash >> 16u) & 0xFFu) < tChance);
+                                                            if (fStyle == 2u) {
+                                                                folBlk = (fcfg.w & 0xFFFFu); // short_grass in bamboo jungle
+                                                                folH = 1;
+                                                            } else {
+                                                                folBlk = makeTall ? (fcfg.z >> 16u) : (fcfg.z & 0xFFFFu);
+                                                                folH = makeTall ? 2 : 1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (folH > 0 && folBlk != 0u) {
+                                            int folTop = sTop + folH;
+                                            if (cursorRel > folTop) {
+                                                emitRun(writer, folTop, cursorRel, BLOCK_AIR, skyBiome, airSky, 0u);
+                                            }
+                                            uint folSky = HAS_SKYLIGHT ? (!seenSolid ? 15u : (HAS_CEILING ? 0u : 10u)) : 0u;
+                                            emitRun(writer, sTop, folTop, folBlk, spanBiome, folSky, getBlockLightEmission(folBlk));
+                                        } else {
+                                            emitRun(writer, sTop, cursorRel, BLOCK_AIR, skyBiome, airSky, 0u);
+                                        }
                                     }
-                                    topSolidSky = (HAS_SKYLIGHT && !seenSolid) ? 15u : 0u;
+                                    topSolidSky = HAS_SKYLIGHT ? (!seenSolid ? 15u : (HAS_CEILING ? 0u : 10u)) : 0u;
                                 }
                                 if (FLUID_IS_LAVA && sTop >= SEA_LEVEL_REL && sTop <= SEA_LEVEL_REL + 14) {
                                     topSolidBlk = uint(14 - (sTop - SEA_LEVEL_REL));
@@ -1809,21 +2628,21 @@ public final class WorldShaderAssembler {
                             }
                         }
 
-                        for (int k = 0; k < segCount; k++) {
-                            uint blk = segBlk[k];
-                            uint skyL = (k == 0) ? topSolidSky : 0u;
-                            uint blkL = max((k == 0) ? topSolidBlk : 0u, getBlockLightEmission(blk));
-                            emitRun(writer, segBot[k], segTop[k], blk, spanBiome, skyL, blkL);
+                        for (int k = segBegin; k < segEnd; k++) {
+                            uint blk = allSegBlk[k];
+                            uint skyL = (k == segBegin) ? topSolidSky : 0u;
+                            uint blkL = max((k == segBegin) ? topSolidBlk : 0u, getBlockLightEmission(blk));
+                            emitRun(writer, allSegBot[k], allSegTop[k], blk, spanBiome, skyL, blkL);
                         }
 
                         cursorRel = sBot;
                         seenSolid = true;
                     }
 
-                    // Emit remaining air/fluid down to relY = 0 (e.g. ocean void or End void)
+                    // Emit remaining air/fluid down to relY = 0 (e.g. ocean beneath floating island, or End void)
                     if (cursorRel > 0) {
                         bool enableSnowBottom = ((params.featureFlags & 1) != 0) ? ((params.featureFlags & 4) != 0) : ENABLE_SNOW_ICE;
-                        uint airSky = (HAS_SKYLIGHT && !seenSolid) ? 15u : 0u;
+                        uint airSky = HAS_SKYLIGHT ? (!seenSolid ? 15u : (HAS_CEILING ? 0u : 10u)) : 0u;
                         if (ENABLE_FLUID && 0 < SEA_LEVEL_REL) {
                             int fluidTop = min(cursorRel, SEA_LEVEL_REL);
                             if (cursorRel > fluidTop) {
@@ -1837,7 +2656,7 @@ public final class WorldShaderAssembler {
                                     emitRun(writer, 0, fluidTop - 1, BLOCK_FLUID, skyBiome, 14u, 0u);
                                 }
                             } else {
-                                uint fluidSky = (!FLUID_IS_LAVA && HAS_SKYLIGHT && !seenSolid) ? 15u : 0u;
+                                uint fluidSky = (!FLUID_IS_LAVA && HAS_SKYLIGHT) ? (!seenSolid ? 15u : (HAS_CEILING ? 0u : 10u)) : 0u;
                                 uint fluidBlk = FLUID_IS_LAVA ? 15u : 0u;
                                 emitRun(writer, 0, fluidTop, BLOCK_FLUID, skyBiome, fluidSky, fluidBlk);
                             }

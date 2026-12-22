@@ -45,12 +45,19 @@ public final class NoiseLayerTable {
             double fudgeYScale
     ) {}
 
-    public record NoiseStackRef(int firstOctaveIndex, int octaveCount) {}
+    public record NoiseStackRef(int firstOctaveIndex, int octaveCount, boolean simplexOnly, boolean hasSmeared) {
+        public String glslFuncName() {
+            if (simplexOnly) return "evalSimplexStack";
+            if (hasSmeared) return "evalSmearedStack";
+            return "evalPerlinStack";
+        }
+    }
 
     private static final double ROUND_OFF = 33554432.0; // 2^25 (matches GradientNoise.ROUND_OFF)
 
     private final List<OctaveEntry> octaves = new ArrayList<>();
     private final List<Integer> permTable = new ArrayList<>();
+    private final List<Integer> splineData = new ArrayList<>();
     private final Map<GradientNoise, Integer> permBaseCache = new IdentityHashMap<>();
 
     public NoiseStackRef registerNoise(Noise noise, double xzScale, double yScale) {
@@ -60,7 +67,19 @@ public final class NoiseLayerTable {
     public NoiseStackRef registerNoise(Noise noise, double xzScale, double yScale, AxisMapping axisMapping) {
         int start = octaves.size();
         collectRecursive(noise, xzScale, yScale, 1.0f, axisMapping);
-        return new NoiseStackRef(start, octaves.size() - start);
+        int count = octaves.size() - start;
+        boolean simplexOnly = count > 0;
+        boolean hasSmeared = false;
+        for (int i = start; i < start + count; i++) {
+            Kind k = octaves.get(i).kind();
+            if (k != Kind.SIMPLEX) {
+                simplexOnly = false;
+            }
+            if (k == Kind.SMEARED_PERLIN) {
+                hasSmeared = true;
+            }
+        }
+        return new NoiseStackRef(start, count, simplexOnly, hasSmeared);
     }
 
     public int registerSimplex(SimplexNoise simplex) {
@@ -153,8 +172,14 @@ public final class NoiseLayerTable {
         }
         int base = permTable.size();
         byte[] perms = NoiseReflector.getPerms(noise);
-        for (int i = 0; i < 256; i++) {
-            permTable.add(perms[i] & 0xFF);
+        // Pack 4 permutation bytes per int (64 ints instead of 256 ints -> 4x smaller L1 cache footprint!)
+        for (int i = 0; i < 64; i++) {
+            int o = i << 2;
+            int packed = (perms[o] & 0xFF)
+                    | ((perms[o + 1] & 0xFF) << 8)
+                    | ((perms[o + 2] & 0xFF) << 16)
+                    | ((perms[o + 3] & 0xFF) << 24);
+            permTable.add(packed);
         }
         permBaseCache.put(noise, base);
         return base;
@@ -170,11 +195,34 @@ public final class NoiseLayerTable {
 
     public static final int OCTAVE_META_INTS = 8;
 
+    public int splineDataSize() {
+        return splineData.size();
+    }
+
+    public int allocateSplineInts(int count) {
+        int off = splineData.size();
+        for (int i = 0; i < count; i++) {
+            splineData.add(0);
+        }
+        return off;
+    }
+
+    public void setSplineInt(int index, int value) {
+        splineData.set(index, value);
+    }
+
+    public int getSplineBaseOffset() {
+        int metaInts = Math.max(1, octaves.size()) * OCTAVE_META_INTS;
+        int permInts = Math.max(64, permTable.size());
+        return metaInts + permInts;
+    }
+
     public int[] buildPermTableArray() {
         int octCount = octaves.size();
         int metaInts = Math.max(1, octCount) * OCTAVE_META_INTS;
-        int permInts = Math.max(256, permTable.size());
-        int[] out = new int[metaInts + permInts];
+        int permInts = Math.max(64, permTable.size());
+        int splineInts = splineData.size();
+        int[] out = new int[metaInts + permInts + splineInts];
 
         for (int i = 0; i < octCount; i++) {
             OctaveEntry oct = octaves.get(i);
@@ -191,6 +239,10 @@ public final class NoiseLayerTable {
         }
         for (int i = 0; i < permTable.size(); i++) {
             out[metaInts + i] = permTable.get(i);
+        }
+        int splineBase = metaInts + permInts;
+        for (int i = 0; i < splineInts; i++) {
+            out[splineBase + i] = splineData.get(i);
         }
         return out;
     }
