@@ -1,98 +1,153 @@
 # DH Parallelism
 
-A Minecraft **Fabric 26.4** mod that offloads **Distant Horizons** LOD terrain generation to the GPU via **Vulkan Compute Shaders**, accelerating generation from ~100–300 chunks/s on CPU to **19,650–48,300+ chunks/s** at full `1×1` block resolution (and up to **3.94M chunks/s** equivalent at coarser LOD detail levels), with **bit-exact `Xoroshiro128++` deterministic GPU trees, icebergs, ice spikes, seabed/river disks & foliage/kelp**, **exact vanilla Frozen Ocean `SurfaceExtensions` icebergs**, **adaptive DH CPU-queue backpressure**, **low-priority GPU compute throttling**, **lazy/zoom-aware Detail-0 gating**, and an **auto-fading top-right HUD progress card**.
+A Minecraft **Fabric 26.4** mod that offloads **Distant Horizons 3.5.0** LOD world generation to the GPU via **Vulkan Compute Shaders** and **Stateless / Zero-SQLite Virtual LOD Streaming**.
+
+Instead of grinding CPU cores for hours and filling gigabytes of SQLite files for unvisited terrain, DH Parallelism compiles your world's live noise router, biome tree, material rules, deterministic features, surface ravines, and landmark structures into GLSL 450 compute shaders and streams LOD sections straight from an LZ4-compressed in-memory GPU cache—accelerating generation from ~100–300 chunks/s on CPU to **37,700–41,300+ chunks/s** at full `1×1` block resolution (and up to **4.45M chunks/s** equivalent at coarser LOD detail levels), while compositing real visited (`LIGHT`) chunks seamlessly on top.
 
 ---
 
-## Speed Comparisons (vs. Base Distant Horizons)
+## Key Features
 
-Benchmarked on **Minecraft 26.4 Overworld** using an **NVIDIA GeForce RTX 5070 Ti** (Vulkan 1.4, dedicated low-priority async compute queue) and **AMD Ryzen 7 9800X3D** (`VulkanLodGeneratorTest`, unthrottled / `UNLIMITED` GPU + readback harness), compared against base Distant Horizons' default CPU `FEATURES` world generator.
+- **Stateless / Zero-SQLite Virtual LOD Streaming**: Serves GPU-generated LOD sections on demand from a memory-bounded, LZ4-compressed immutable SoA cache (`~34 KB` per `64×64` section, `~5.2×` ratio, default `256 MB`, configurable `64–2048 MB`) with single-flight deduplication and active neighborhood pinning during meshing. Unvisited LOD terrain never bloats DH's SQLite database; real visited (`LIGHT`) chunks are tracked via a sparse `SqliteOverlayIndex` and composited over virtual sections seamlessly.
+- **Seed-Accurate GPU Landmarks & Structures (All 3 Dimensions)**: Compiles live structure templates and procedural bakes into compact 4-level mipmapped VRAM voxel atlases (`~1.79 MB` total across all 3 dimensions) with zero extra workgroup shared memory:
+  - **Overworld** (`354` templates, `~695 KB` VRAM): Villages, Ocean Monuments, Woodland Mansions, Desert Pyramids, Jungle Temples, Pillager Outposts.
+  - **The Nether** (`174` templates, `~1,042 KB` VRAM): Exact Nether Fortresses & Bastion Remnants.
+  - **The End** (`20` templates, `~50 KB` VRAM): Exact End Cities & floating End Ships (`100.00%` Detail-0 voxel parity) + bit-exact `Xoroshiro128++` Chorus Fruit.
+- **Deterministic Vanilla-Matched Features, Lakes & Ravines**:
+  - Bit-exact 64-bit GPU `Xoroshiro128++` / `LegacyRandomSource` compilation of live Minecraft 26.4 `PlacedFeature`s: biome trees (Oak, Fancy Oak, Birch, Spruce, Pine, Mega Spruce/Jungle, Acacia, Dark/Pale Oak, Cherry, Mangrove, Swamp Oak with vines, Giant Mushrooms, Nether Fungi), Frozen Ocean `SurfaceExtensions` + `IcebergFeature` icebergs, Ice Spikes, seabed/river disks, surface foliage, seagrass & kelp.
+  - Deterministic surface lava lakes (with 8-point lower-basin rim validation rejecting hillside false positives) and Basalt Deltas lava/magma puddles.
+  - Thread-safe `CanyonWorldCarver` surface-breaking ravines on Detail 0–2 with bare-rock walls and ocean-floor integrity.
+- **Frame-Time Governor & Low-Priority Async Vulkan Compute**:
+  - Requests `VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR` on an independent headless Vulkan 1.1+ compute context (compatible with both Vulkan and OpenGL Minecraft backends).
+  - Automatic AIMD **Frame-Time Governor** auto-calibrates your baseline frame time (including VSync/FPS-capped displays), backs off smoothly during render spikes, and boosts while paused/idle—paired with `SMOOTH` / `BALANCED` / `FAST` / `UNLIMITED` presets.
+- **Zoom-Safe Lazy Detail-0 Gating**: Keeps distant LODs at fast Detail 1+ until within `lazyDetail0RadiusChunks` (default `16` ch) or inspected inside a spyglass / zoom cone, without letting empty ungenerated children hide already-rendered coarse LODs.
+- **Multiplayer Seed Mode (No Server DH Required)**: Join any server without Distant Horizons installed, run `/dhp seed <seed>` to verify against loaded client chunks (biomes & terrain heights), and stream GPU LODs client-side.
+- **In-Game Config UI, HUD Card & Localization**: Native Minecraft 26.4 configuration screen via Mod Menu or `/dhp config`, auto-fading top-right compile/streaming progress HUD card, and full English (`en_us`) & Korean (`ko_kr`) localization.
 
-> **In-Game Pacing Note:** The tables below measure unthrottled (`UNLIMITED`) GPU compute + readback throughput. In normal gameplay, DH Parallelism defaults to the **`BALANCED`** throttle preset (`60%` GPU duty cycle + `dhCpuBackpressure = true`), which intentionally paces GPU dispatches to match what Distant Horizons' CPU meshing and SQLite threads can absorb without stuttering frame rates. Switch to `/dhp throttle unlimited` (or `fast`) when pre-generating.
+---
 
-### Mode-by-Mode Overview
+## Performance Benchmarks
 
-| Generator / Mode | Typical Peak Speed (Detail 0) | Speedup vs. Base DH | Terrain & Biome Parity | Visual Parity (Trees / Ice / Features) | Best For |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Base Distant Horizons (CPU `FEATURES`)** | ~100–300 chunks/s *(up to ~500 on high-core CPUs)* | `1×` (baseline) | 100% vanilla noise & biomes | 100% vanilla surface features *(no structures)* | Reference baseline |
-| **DH Parallelism — Parity Mode** (`parityMode = true`) | ~400–900 chunks/s *(CPU-bound by vanilla `StepFeatures`; coarse LODs still full GPU)* | **~2×–3×** (Detail 0), **100×+** (coarse LODs) | **100.00%** biomes, exact vanilla chunks | **~99–100%** *(exact vanilla trees, icebergs, snow, lakes; skips 69.1% invisible underground features)* | Exact tree & iceberg placement everywhere |
-| **DH Parallelism — Fast GPU Mode** (`parityMode = false`, default) | **19,650–20,468 chunks/s** (multi-threaded DH pipeline) / **45,169–48,347 chunks/s** (batched GPU) | **~70×–150×** sustained *(up to **240×+** batched GPU)* | **100.00%** biomes, **0.06–0.13 block** mean height error | **~95–98%** *(deterministic vanilla `Xoroshiro128++` trees, giant mushrooms, icebergs, ice spikes & river/seabed disks, exact vanilla Frozen Ocean `SurfaceExtensions` icebergs, surface foliage/seagrass/kelp, snow/ice, sky lighting)* | Ultra-fast 256–512+ RD loading, low CPU load & multiplayer seed pre-gen |
+Benchmarked on **Minecraft 26.4 Overworld** (full shader with Overworld Landmarks, Villages, Surface Lakes, Ravines & Deterministic Features enabled) on an **NVIDIA GeForce RTX 5070 Ti** (Vulkan 1.4, low-priority async compute queue) and **AMD Ryzen 7 9800X3D** (`VulkanLodGeneratorTest`, unthrottled GPU + readback harness):
 
-### Measured GPU Throughput by Detail Level (Overworld, Fast GPU Mode, Unthrottled)
+> **In-Game Pacing Note:** Benchmarks below measure unthrottled (`UNLIMITED`) GPU throughput. In normal gameplay, DH Parallelism defaults to **`BALANCED`** (`60%` duty cycle + automatic Frame-Time Governor) so GPU LOD streaming never stutters frame pacing.
 
-#### Batched GPU Dispatch (`16 sections/dispatch`, `64×64` columns/section)
-| DH Detail Level | Block Grid | Chunks Generated | Wall Time (GPU Time) | Throughput | Equivalent Speedup vs. 200 ch/s CPU |
+### Batched GPU Dispatch (`16 sections/dispatch`, `64×64` columns/section, Overworld)
+
+| DH Detail Level | Block Grid | Chunks Generated | Wall Time (GPU Time) | Throughput | Speedup vs. ~200 ch/s CPU DH |
 | :--- | :--- | ---: | :--- | ---: | ---: |
-| **Detail 0** | `1×1` blocks/col | `4,096` | `90.7 ms` (`80.1 ms`) | **45,169 chunks/s** *(up to ~48.3k)* | **~226×** |
-| **Detail 1** | `2×2` blocks/col | `16,384` | `139.2 ms` (`137.7 ms`) | **117,738 chunks/s** | **~589×** |
-| **Detail 2** | `4×4` blocks/col | `65,536` | `211.9 ms` (`210.6 ms`) | **309,241 chunks/s** | **~1,546×** |
-| **Detail 3** | `8×8` blocks/col | `262,144` | `204.6 ms` (`203.5 ms`) | **1,281,114 chunks/s** | **~6,406×** |
-| **Detail 4** | `16×16` blocks/col | `1,048,576` | `265.9 ms` (`264.5 ms`) | **3,943,881 chunks/s** | **~19,719×** |
+| **Detail 0** | `1×1` blocks/col | `4,096` | `108.5 ms` (`106.2 ms`) | **37,736 chunks/s** *(up to ~41.3k)* | **~189×** |
+| **Detail 1** | `2×2` blocks/col | `16,384` | `170.6 ms` (`169.5 ms`) | **96,043 chunks/s** | **~480×** |
+| **Detail 2** | `4×4` blocks/col | `65,536` | `189.1 ms` (`188.0 ms`) | **346,642 chunks/s** | **~1,733×** |
+| **Detail 3** | `8×8` blocks/col | `262,144` | `205.3 ms` (`204.1 ms`) | **1,277,089 chunks/s** | **~6,385×** |
+| **Detail 4** | `16×16` blocks/col | `1,048,576` | `235.8 ms` (`234.4 ms`) | **4,447,833 chunks/s** | **~22,239×** |
 
-#### End-to-End Multi-Threaded Single-Section DH Pipeline (`8 threads`, `8 slots`, full GPU + host readback)
+### Multi-Threaded Single-Section Pipeline (`8 threads`, `8 compute slots`, GPU + host readback)
+
 | DH Detail Level | Sections / Chunks | Wall Time | Throughput |
-| :--- | :--- | :--- | ---: |
-| **Detail 0** (`1×1`) | `256` sections (`4,096` chunks) | `208.5 ms` | **19,650 chunks/s** *(up to ~20.5k)* |
-| **Detail 2** (`4×4`) | `256` sections (`65,536` chunks) | `581.4 ms` | **112,730 chunks/s** |
+| :--- | :--- | ---: | ---: |
+| **Detail 0** (`1×1`) | `256` sections (`4,096` chunks) | `271.5 ms` | **15,087 chunks/s** |
+| **Detail 2** (`4×4`) | `256` sections (`65,536` chunks) | `737.7 ms` | **88,843 chunks/s** |
 
-#### Parity-Mode GPU Chunk-Step Acceleration (`36`-chunk `6×6` DH batch)
-| Vanilla Stage Offloaded to GPU | Batch Time | Raw GPU Throughput | Notes |
+### Shader Compilation & Landmark Atlas Overhead
+
+| Dimension | Landmark Atlas | Assemble + SPIR-V Compile | Notes |
 | :--- | :--- | ---: | :--- |
-| **GPU `StepBiomes`** (full 3D quart grid) | `1.70 ms` | **~21,176 chunks/s** | vs. `13.26 ms` CPU for just 6 sparse chunks |
-| **GPU `StepTerrain`** (`STEP_Y=2`, exact `MaterialRule` + `isSteep`) | `1.23 ms` | **29,219 chunks/s** | Feeds straight into vanilla CPU `StepFeatures` |
-| **Underground Feature Filter** (LOD-only) | — | Skips **69.1%** of placed features | Skips `1,843 / 2,667` buried ores/dungeons/geodes/dripstone across 57 biomes; keeps all `824` surface features |
+| **Overworld** | `354` templates, `694.8 KB` VRAM | `186.0 ms` (`31.3 ms` AST + `154.7 ms` SPIR-V) | Empty-terrain landmark overhead: **`1.070×`** (`70.7 ms` vs `66.1 ms`) |
+| **The Nether** | `174` templates, `1,041.9 KB` VRAM | `94.5 ms` | Fortresses + Bastion Remnants |
+| **The End** | `20` templates, `49.7 KB` VRAM | `85.2 ms` | End Cities + Ships (`4.77 ms` tower D0, `3.61 ms` ship D0) |
 
-> **First-Time Shader Compilation:** Compiling the live Overworld worldgen AST (with SSBO `CubicSpline` table, deterministic `Xoroshiro128++` features, and 4× packed permutation tables) to SPIR-V takes **~77 ms** (~445 KB SPIR-V) plus a fast one-time GPU driver pipeline compile, with live progress shown on the loading screen and HUD card. Subsequent loads hit the in-memory + SHA-256 SPIR-V and Vulkan pipeline caches in `config/dh-parallelism-cache/` and initialize in milliseconds.
-
----
-
-## Vanilla Parity Breakdown (vs. Vanilla & Base Distant Horizons)
-
-All quantitative parity checks below are automated in `VulkanLodGeneratorTest` against Mojang's live CPU `RandomState`, `NoiseRouter`, and `NoiseBiomeResolver` (MC 26.4 Overworld, seed `123456789012345`):
-
-### Quantitative Parity Metrics
-
-| Worldgen Component | Base DH (`FEATURES`) | DH Parallelism (Parity Mode) | DH Parallelism (Fast GPU Mode) | Measured Result (`VulkanLodGeneratorTest`) |
-| :--- | :--- | :--- | :--- | :--- |
-| **3D Biome Classification** (`Climate.RTree` / End) | 100% | **100.00%** | **100.00%** *(quart-snapped `4×4×4`)* | **`2,304 / 2,304` exact (`100.00%`)** |
-| **Terrain Shape — Near Spawn** `(0, 0)` | 100% | ~100% | **~99.9%** *(exact `4×8×4` trilinear cell grid)* | **`0.06` blocks** mean error, `max 1` block (`64/64` within 4) |
-| **Terrain Shape — Far Coords** `(100k, -250k)` | 100% | ~100% | **~99.9%** *(double-precision mod-256 phase wrap)* | **`0.13` blocks** mean error (`63/64` within 4) |
-| **Terrain Shape — Far Horizon LODs** (Detail 8 & 12) | Downsampled / coarse | Downsampled / coarse | **~99%** *(direct GPU evaluation)* | **`1.08` blocks** mean error (Detail 8), **`1.38` blocks** (Detail 12) |
-| **Surface Materials (`MaterialRule`)** | 100% | 100% | **~99%** *(compiled live from world's `MaterialRule` tree)* | Grass, sand, snow, terracotta bands, deepslate, bedrock, Nether/End |
-| **Snow & Frozen Ocean Rules** | 100% | 100% | **~99%** *(exact `Biome` temperature noise + `FROZEN` modifier)* | `0` dry-biome snow leaks; open water + ice patches match vanilla |
-| **Lighting (Sky & Canopy Shade)** | 100% (`DhLightingEngine`) | 100% (`DhLightingEngine`) | **~95%** *(GPU sky light + canopy/underwater attenuation)* | `0` unlit exposed columns; soft shadow under canopies |
-| **Trees, Mushrooms & Foliage** | 100% vanilla placement | 100% vanilla placement | **Deterministic GPU `Xoroshiro128++`** *(compiled from live biome `PlacedFeature`s)* | Matches biome density, trunk/canopy shapes (incl. 2×2 Dark/Pale Oak, Cherry, Giant Spruce/Jungle, Mushroom Island), surface foliage & seabed seagrass/kelp |
-| **Icebergs & Ice Spikes** | 100% vanilla placement | 100% vanilla placement | **Exact `SurfaceExtensions` + deterministic `IcebergFeature`** *(toggleable in config)* | Seed-exact broad Frozen Ocean icebergs + carved/smoothed pillars & Ice Spikes |
-| **Structures (Villages, Monuments, Outposts)** | Skipped *(unless `INTERNAL_SERVER`)* | Skipped *(same as base DH `FEATURES`)* | Skipped | Appear automatically once real chunks load |
-| **Cave Carvers & Underground Ores** | Carvers yes, buried ores yes | Underground buried features skipped in LODs | Surface/noise caves yes; `WorldCarver` tunnels skipped | Not visible from the surface at LOD distances |
-
-### What You'll Notice in Practice
-- **Mountains, valleys, rivers, coastlines, and biome borders** match vanilla terrain closely even at hundreds of thousands of blocks from spawn (mean error `< 0.15` blocks, `100%` exact quart biomes).
-- **In Fast GPU Mode (~95–98% overall visual parity):** Trees, giant mushrooms, Frozen Ocean icebergs, Ice Spikes, riverbed disks, surface foliage (grass, ferns, flowers, bamboo, sugar cane), and underwater seagrass/kelp are generated deterministically on the GPU from Minecraft's live biome registries and `Xoroshiro128++` / `SurfaceExtensions` rules. Exact individual tree branch/foliage blocks can still shift slightly when real chunks load, and structures (villages, monuments, etc.) / surface ponds appear once visited.
-- **In Parity Mode (~99–100% visual parity):** Detail-0 LODs run real vanilla `StepFeatures` on top of GPU-computed biomes and terrain, matching base Distant Horizons' `FEATURES` generator on trees, icebergs, lakes, and snow while staying **~2×–3× faster** (and skipping `69.1%` of invisible underground features only inside temporary LOD chunks — never touching real saved chunks).
-- **Automatic Upgrade on Fly-Over (Singleplayer & Multiplayer):** Whenever you fly near or load real chunks, Distant Horizons stores them at `LIGHT` priority (`9`), which automatically replaces GPU-generated LODs (`FEATURES`, `8`) with 100% real chunk data.
+Subsequent world loads hit the SHA-256 atomic on-disk SPIR-V and Vulkan pipeline cache in `config/dh-parallelism-cache/` and initialize in milliseconds.
 
 ---
 
-## How It Works
+## Vanilla Parity Metrics
 
-1. **Live Worldgen AST -> GLSL 450 JIT Compiler**: On `DhApiLevelLoadEvent`, DH Parallelism inspects the active `ServerLevel`'s live `NoiseBasedChunkGenerator` (`NoiseRouter`, `NormalNoise` / `BlendedNoise` / `SimplexNoise` permutation tables, `CubicSpline`s, 6D `Climate.RTree` / `TheEndBiomeSource`, and `MaterialRule` surface/bedrock/deepslate/Badlands terracotta rules) and compiles a dimension-specific GLSL 450 compute shader.
-2. **Exact Shared-Memory `UpscaleFunction` Cell Grid & 2D Hoisting**: Replicates Mojang's `4×8×4` (Overworld/Nether) and `8×4×8` (End) `UpscaleFunction` trilinear interpolation in workgroup shared memory at `STEP_Y = 1` precision while hoisting 2D-only noise/splines once per column and applying double-precision mod-256 phase wrapping per dispatch.
-3. **Standalone Headless Vulkan Compute Engine**: Uses Minecraft 26.4's bundled `lwjgl-vulkan` and `lwjgl-shaderc` on an independent Vulkan 1.1+ compute context (preferring a dedicated async compute queue on the discrete GPU), completely decoupled from Minecraft's render thread (works with both Vulkan and OpenGL Blaze3D backends).
-4. **GPU-Side RLE & Concurrent Slot Pool**: Columns are evaluated vertically with material assignment, fluid fill, procedural 3D trees/icebergs, snow/ice, sky lighting, and top-down run-length encoding directly on the GPU, then unpacked via a pool of persistently mapped execution slots straight into Distant Horizons `IDhApiFullDataSource` (`EDhApiWorldGeneratorReturnType.API_DATA_SOURCES`).
-5. **On-Disk SPIR-V Cache**: Compiled SPIR-V shaders are SHA-256 cached in `config/dh-parallelism-cache/` so repeat world loads initialize in milliseconds.
+Verified automatically across **44 hardware Vulkan & unit tests** (`VulkanLodGeneratorTest`, `LandmarkStructureTest`, `SurfaceLakesAndCarversTest`, `VirtualLodCacheTest`, `VisualParityAndShutdownTest`, `FrameTimeGovernorTest`) against Mojang's live MC 26.4 `RandomState`, `NoiseRouter`, and structure generators:
+
+| Worldgen Component | Measured Parity |
+| :--- | :--- |
+| **3D Biome Classification** (`Climate.RTree` / End) | **`100.00%` exact** quart-snapped `4×4×4` biomes |
+| **Terrain Shape — Near Spawn** `(0, 0)` | **`0.17` blocks** mean abs error (`63/64` within 4 blocks) |
+| **Terrain Shape — Far Coords** `(100k, -250k)` | **`0.02` blocks** mean abs error, `max 1` block (`64/64` within 4) |
+| **Terrain Shape — Far Horizon** (Detail 8 & 12) | **`1.08` blocks** (D8) / **`1.38` blocks** (D12) mean abs error |
+| **End Cities & Floating Ships** | **`100.00%` layout parity** (32 cities / 1,406 pieces / 15 ships), **`26,239 / 26,239` (100.000%)** D0 voxel parity |
+| **End Chorus Fruit** | **`25 / 25` (`100.00%`)** bit-exact D0 voxel parity |
+| **Nether Fortresses** | **`100.00%` exact** thread-safe layout parity (24 fortresses / 2,909 pieces) |
+| **Virtual LOD LZ4 Round-Trip** | **`100%` bit-exact** RLE decompression (`~5.2×` compression, `~34.4 KB` / section) |
+
+---
+
+## Architecture Overview
+
+1. **Live Worldgen AST -> GLSL 450 JIT Compiler** (`WorldShaderAssembler`, `DensityGlslCompiler`, `MaterialRuleGlslCompiler`, `BiomeTreeCompiler`, `NoiseLayerTable`): Inspects the live `NoiseBasedChunkGenerator` (`NoiseRouter`, `NormalNoise` / `BlendedNoise` / `SimplexNoise` permutation tables, `CubicSpline`s, 6D `Climate.RTree` / `TheEndBiomeSource`, and `MaterialRule` tree) and compiles a dimension-specific GLSL 450 compute shader.
+2. **Shared-Memory Cell Grid & Double-Precision Phase Wrap**: Replicates Mojang's `4×8×4` (Overworld/Nether) and `8×4×8` (End) `UpscaleFunction` trilinear cell grid in workgroup shared memory with mod-256 double-precision octave phase wrapping per dispatch so far coordinates (`100k+`) remain drift-free.
+3. **Landmark Atlas & Deterministic Feature Pipeline** (`LandmarkStructureCompiler`, `DeterministicFeatureCompiler`, `RavineCarverPlanner`): Packs structure templates into 4-level mipmapped VRAM atlases and evaluates `Xoroshiro128++` features, surface lakes, and ravines in workgroup-cooperative shared memory.
+4. **Standalone Headless Vulkan Compute Engine** (`VulkanComputeContext`, `VulkanComputePipeline`, `GlslToSpirvCompiler`): Uses Minecraft 26.4's bundled `lwjgl-vulkan` and `lwjgl-shaderc` on a dedicated low-priority compute queue with an 8-slot persistently mapped ring buffer and atomic SPIR-V disk cache.
+5. **Stateless Virtual LOD Layer** (`VirtualLodService`, `VirtualLodCache`, `SqliteOverlayIndex`): Intercepts DH's `FullDataSourceProviderV2` reads to serve LZ4-cached virtual sections composited with real `LIGHT` SQLite overlays, without writing generated LODs to disk.
 
 ---
 
 ## Requirements
 
-- **Minecraft**: `26.4`
+- **Minecraft**: `26.4` (compatible with `26.4.x`)
 - **Java**: `25+`
 - **Fabric Loader**: `>=0.20.1`
 - **Fabric API**: `0.169.3+26.4`
-- **Distant Horizons**: `3.4.1-26.4` (or compatible 26.4 build)
-- **GPU**: Any Vulkan 1.1+ capable GPU (gracefully falls back to DH's default CPU generator if unavailable or if a dimension uses a non-noise `ChunkGenerator`)
-- **Mod Menu** *(optional)*: Enables the in-game configuration screen
+- **Distant Horizons**: `3.5.0` (`>=3.4.0 <3.7.0`)
+- **GPU**: Any Vulkan 1.1+ capable GPU (gracefully falls back to DH's default CPU generator if unavailable or for non-noise dimensions)
+- **Mod Menu** *(optional)*: Adds a Configure button in the Mods list (you can always open the screen directly via `/dhp config`)
+
+---
+
+## Commands
+
+All client commands are available under both `/dhp` and `/dhparallelism`:
+
+| Command | Scope | Description |
+| :--- | :--- | :--- |
+| `/dhp config` | Client | Open the in-game DH Parallelism configuration screen (no Mod Menu required) |
+| `/dhp status` *(or `/dhp`)* | Client & Server | Show GPU status, active dimensions, Virtual LOD cache stats, rolling chunks/s, GPU latency, and Frame-Time Governor state |
+| `/dhp toggle` | Client & Server | Enable or disable GPU LOD generation live |
+| `/dhp clearcache` | Client & Server | Clear the in-memory Virtual LOD section cache (keeps real visited `LIGHT` chunks in SQLite) |
+| `/dhp clearlods [dimension\|all]` | Client | Wipe DH's SQLite LOD database for the current dimension, a named dimension, or `all`, and immediately regenerate fresh LODs |
+| `/dhp seed <seed> [force]` | Client | Verify and save a multiplayer server's world seed to enable client-side GPU LOD streaming |
+| `/dhp seed status` / `/dhp seed clear` | Client | Check or remove the saved multiplayer seed for the current server |
+
+---
+
+## Configuration (`config/dh-parallelism.json`)
+
+Configure everything in-game via **Mods → DH Parallelism → Configure** or `/dhp config`, or edit `config/dh-parallelism.json` directly (`configVersion = 14`, older configs migrate automatically):
+
+```json
+{
+  "configVersion": 14,
+  "enabled": true,
+  "preferredGpuIndex": -1,
+  "gpuThrottleMode": "BALANCED",
+  "virtualLodCacheMemoryMb": 256,
+  "lazyDetail0RadiusChunks": 16,
+  "showProgressHud": true,
+  "enableMultiplayerSeedGen": true,
+  "enableProceduralTrees": true,
+  "enableProceduralIceFeatures": true,
+  "enableSnowAndIce": true,
+  "enableSurfaceFoliage": true,
+  "enableSurfaceLakes": true,
+  "enableSurfaceRavines": true,
+  "enableOverworldStructures": true,
+  "enableVillageStructures": true,
+  "enableNetherStructures": true,
+  "enableEndStructures": true
+}
+```
+
+- **`gpuThrottleMode`**: `"SMOOTH"` (`30%` duty, max 4 tiles), `"BALANCED"` (`60%` duty, max 8 tiles, default), `"FAST"` (`85%` duty, max 12 tiles), or `"UNLIMITED"` (`100%`, bypasses Frame-Time Governor).
+- **`lazyDetail0RadiusChunks`**: `> 0` generates Detail-0 LODs within that chunk radius or when zoomed in (`16` default); `0` = zoom / near-real-chunks only; `-1` = DH default.
+- **`preferredGpuIndex`**: `-1` auto-selects the best discrete Vulkan GPU, or set an explicit physical device index (JSON-only).
+
+---
 
 ## Building & Testing
 
@@ -100,62 +155,10 @@ All quantitative parity checks below are automated in `VulkanLodGeneratorTest` a
 ./gradlew build
 ```
 
-The built mod JAR is placed in `build/libs/dh-parallelism-3.0.0.jar`.
+Run the full 44-test unit + Vulkan hardware suite:
 
----
-
-## Low-CPU Pacing, Zoom-Aware Detail-0 & In-Game Config
-
-- **DH CPU-Queue Backpressure & Low-Priority GPU Throttling:** Requests `VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR` on the compute queue, runs all background threads at `Thread.MIN_PRIORITY`, and monitors Distant Horizons' own downstream CPU pools (`FileHandler`, `UpdatePropagator`, `RenderLoading`) so the GPU automatically paces itself instead of pegging CPU cores with meshing/SQLite backlogs.
-- **Lazy / Zoom-Aware Detail-0 Gating (`lazyDetail0RadiusChunks`, default `16` ch):** Keeps distant LODs at fast Detail 1+ until you walk within the configured radius or zoom in with a spyglass / zoom mod (`CameraZoom` cone).
-- **Upright 3D Trees & Craggy Icebergs Across All Details:** Fine LODs (Detail 0 & 1) use a 3×3 neighborhood gather anchored to each trunk's shared-memory ground height (`s_topY`) so canopies stay level on steep hillsides and Detail-1 trunks never vanish; Coarse LODs (Detail 2+) emit real wood trunks under leafy crowns with cliff-slope filtering instead of smeared leaf pillars.
-- **Mod Menu & `/dhp config` Integration**: Open **Mods → DH Parallelism → Configure** (or run `/dhp config` directly in chat) to switch live between **Fast GPU Mode** and **Full Parity Mode**, choose **GPU Throttle** (`Smooth` / `Balanced` / `Fast` / `Unlimited`), toggle **CPU Backpressure**, set **Detail-0 Radius** (`Zoom Only` / `16 ch + Zoom` / `DH Default`), toggle **3D Trees**, **Icebergs & Spikes**, **Surface Foliage**, **Snow & Ice**, **Progress HUD** (`HUD Card` / `Actionbar` / `Chat` / `Log` / `Off`), and **Multiplayer Seed Mode**.
-- **Multiplayer Seed Mode (No Server DH Required)**: When joining a server without Distant Horizons installed, DH Parallelism prompts once in chat to enter the world seed via `/dhparallelism seed <seed>` (alias `/dhp seed`), verifies the seed against currently rendered client chunks (biomes & terrain heights), and generates missing LODs on your GPU.
-
-### Commands
-- `/dhp config` *(client-side, alias `/dhparallelism config`)* — Open the in-game configuration screen directly without needing Mod Menu
-- `/dhp clearlods [all]` *(client-side, alias `/dhparallelism clearlods [all]`)* — Clear Distant Horizons' LOD SQLite database for the current dimension (or all loaded dimensions) and regenerate fresh LODs immediately
-- `/dhparallelism status` — Show active Vulkan GPU (with `low-prio` flag), mode, throttle preset, CPU backpressure & live DH backlog, and active dimensions
-- `/dhparallelism mode fast|parity` — Switch live between Fast GPU mode and Full Parity mode
-- `/dhparallelism throttle smooth|balanced|fast|unlimited` — Adjust GPU duty-cycle & DH CPU backpressure preset live
-- `/dhparallelism detail0 zoom|default|<4..128>` — Set lazy/zoom-aware Detail-0 LOD radius live
-- `/dhparallelism seed <seed> [force]` *(client-side, alias `/dhp seed`)* — Verify and save a multiplayer server's world seed for client-side GPU LOD generation (`seed status` / `seed clear` to manage)
-- `/dhparallelism stats` — Show rolling & peak chunks/s throughput, GPU latency, and CPU unpack time
-- `/dhparallelism toggle` — Enable/disable GPU LOD generation at runtime
-- `/dhparallelism benchmark [detailLevel]` — Run a live GPU throughput benchmark (detail levels `0..4`)
-- `/dhparallelism reset` — Reset throughput counters
-
----
-
-## Configuration (`config/dh-parallelism.json`)
-
-```json
-{
-  "configVersion": 7,
-  "enabled": true,
-  "preferredGpuIndex": -1,
-  "maxDetailLevel": 12,
-  "forceDetail0Everywhere": false,
-  "lazyDetail0RadiusChunks": 16,
-  "enableMultiplayerSeedGen": true,
-  "lookaheadBufferChunks": 32,
-  "highRenderDistanceWarningThreshold": 512,
-  "verticalSampleStep": 4,
-  "computeSlots": 8,
-  "gpuThrottleMode": "BALANCED",
-  "dhCpuBackpressure": true,
-  "maxRunsPerColumn": 16,
-  "enableMaterialRules": true,
-  "parityMode": false,
-  "gpuAccelerateChunkSteps": true,
-  "skipInvisibleUndergroundFeatures": true,
-  "enableSeaLevelFluid": true,
-  "enableProceduralTrees": true,
-  "enableProceduralIceFeatures": true,
-  "enableSnowAndIce": true,
-  "enableSurfaceFoliage": true,
-  "progressDisplayMode": "HUD",
-  "runDhApiValidation": false,
-  "dumpGeneratedShaders": false
-}
+```bash
+./gradlew test
 ```
+
+The built mod JAR is placed in `build/libs/dh-parallelism-4.0.0-dev1.jar`.

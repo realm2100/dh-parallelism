@@ -464,7 +464,8 @@ public final class DensityGlslCompiler {
         } else if (fn instanceof PowFunction pf) {
             String base = compileExpr3D(pf.base(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
             String exp = compileExpr3D(pf.exponent(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
-            result = bindVar(out, "pow(max(" + base + ", 0.0), " + exp + ")");
+            // Guard against GLSL pow(0.0, <=0.0) / pow(<0.0, y) undefined behavior (NaN/Inf on GPU)
+            result = bindVar(out, "(" + base + " > 0.0 ? pow(" + base + ", " + exp + ") : (" + exp + " == 0.0 ? 1.0 : 0.0))");
         } else if (fn instanceof RangeChoiceFunction rc) {
             String inp = compileExpr3D(rc.input(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
             String v = nextVar();
@@ -483,25 +484,29 @@ public final class DensityGlslCompiler {
             out.append("    }\n");
             result = v;
         } else if (fn instanceof IntervalSelectFunction isf) {
-            String inp = compileExpr3D(isf.input(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
-            String v = nextVar();
-            out.append("    float ").append(v).append(";\n");
             int count = isf.functions().size();
-            for (int i = 0; i < count; i++) {
-                if (i == 0) {
-                    out.append("    if (").append(inp).append(" < ").append(fmtFloat(isf.thresholds().getFloat(0))).append(") {\n");
-                } else if (i < count - 1) {
-                    out.append("    } else if (").append(inp).append(" < ").append(fmtFloat(isf.thresholds().getFloat(i))).append(") {\n");
-                } else {
-                    out.append("    } else {\n");
+            if (count == 1) {
+                result = compileExpr3D(isf.functions().get(0), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
+            } else {
+                String inp = compileExpr3D(isf.input(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
+                String v = nextVar();
+                out.append("    float ").append(v).append(";\n");
+                for (int i = 0; i < count; i++) {
+                    if (i == 0) {
+                        out.append("    if (").append(inp).append(" < ").append(fmtFloat(isf.thresholds().getFloat(0))).append(") {\n");
+                    } else if (i < count - 1) {
+                        out.append("    } else if (").append(inp).append(" < ").append(fmtFloat(isf.thresholds().getFloat(i))).append(") {\n");
+                    } else {
+                        out.append("    } else {\n");
+                    }
+                    StringBuilder br = new StringBuilder();
+                    String val = compileExpr3D(isf.functions().get(i), lx, y, lz, wx, wy, wz, canHoist2D, br, new IdentityHashMap<>(localCache));
+                    appendIndented(out, br);
+                    out.append("        ").append(v).append(" = ").append(val).append(";\n");
                 }
-                StringBuilder br = new StringBuilder();
-                String val = compileExpr3D(isf.functions().get(i), lx, y, lz, wx, wy, wz, canHoist2D, br, new IdentityHashMap<>(localCache));
-                appendIndented(out, br);
-                out.append("        ").append(v).append(" = ").append(val).append(";\n");
+                out.append("    }\n");
+                result = v;
             }
-            out.append("    }\n");
-            result = v;
         } else if (fn instanceof RoundFunction rf) {
             String inp = compileExpr3D(rf.input(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
             String mult = compileExpr3D(rf.multiple(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
@@ -516,15 +521,22 @@ public final class DensityGlslCompiler {
         } else if (fn instanceof SplineFunction sf) {
             result = compileSplineCall(sf.spline(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
         } else if (fn instanceof DomainWarpFunction dw) {
+            // Exact MC 26.4 DomainWarpFunction$Sampler: truncates offsets to int before adding to block coords
             String dx = compileExpr3D(dw.offsetX(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
             String dy = compileExpr3D(dw.offsetY(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
             String dz = compileExpr3D(dw.offsetZ(), lx, y, lz, wx, wy, wz, canHoist2D, out, localCache);
-            String nlx = bindVar(out, "(" + lx + " + " + dx + ")");
-            String ny = bindVar(out, "(" + y + " + " + dy + ")");
-            String nlz = bindVar(out, "(" + lz + " + " + dz + ")");
-            String nwx = "int(floor(float(" + wx + ") + " + dx + "))";
-            String nwy = "int(floor(float(" + wy + ") + " + dy + "))";
-            String nwz = "int(floor(float(" + wz + ") + " + dz + "))";
+            String idx = "iw_" + (varCounter++);
+            String idy = "iw_" + (varCounter++);
+            String idz = "iw_" + (varCounter++);
+            out.append("    int ").append(idx).append(" = int(").append(dx).append(");\n");
+            out.append("    int ").append(idy).append(" = int(").append(dy).append(");\n");
+            out.append("    int ").append(idz).append(" = int(").append(dz).append(");\n");
+            String nlx = bindVar(out, "(" + lx + " + float(" + idx + "))");
+            String ny = bindVar(out, "(" + y + " + float(" + idy + "))");
+            String nlz = bindVar(out, "(" + lz + " + float(" + idz + "))");
+            String nwx = "(" + wx + " + " + idx + ")";
+            String nwy = "(" + wy + " + " + idy + ")";
+            String nwz = "(" + wz + " + " + idz + ")";
             result = compileExpr3D(dw.input(), nlx, ny, nlz, nwx, nwy, nwz, false, out, new IdentityHashMap<>());
         } else if (fn instanceof SliceFunction sf) {
             int coord = sf.coordinate();
@@ -806,18 +818,20 @@ public final class DensityGlslCompiler {
         String px = (sx == null) ? lx
                 : (Math.abs(invXz - 1.0) < 1e-6 ? "(" + lx + " + " + sx + ")"
                 : "(" + lx + " + (" + sx + ") * " + fmtFloat((float) invXz) + ")");
-        String py = (nf.yScale() == 0.0) ? "0.0"
+        String py = (nf.yScale() == 0.0 && sy == null) ? "0.0"
+                : ((nf.yScale() == 0.0) ? sy
                 : ((sy == null) ? y
                 : (Math.abs(invY - 1.0) < 1e-6 ? "(" + y + " + " + sy + ")"
-                : "(" + y + " + (" + sy + ") * " + fmtFloat((float) invY) + ")"));
+                : "(" + y + " + (" + sy + ") * " + fmtFloat((float) invY) + ")")));
         String pz = (sz == null) ? lz
                 : (Math.abs(invXz - 1.0) < 1e-6 ? "(" + lz + " + " + sz + ")"
                 : "(" + lz + " + (" + sz + ") * " + fmtFloat((float) invXz) + ")");
 
-        NoiseLayerTable.AxisMapping mapping = (nf.yScale() == 0.0)
+        NoiseLayerTable.AxisMapping mapping = (nf.yScale() == 0.0 && sy == null)
                 ? NoiseLayerTable.AxisMapping.XZ0
                 : NoiseLayerTable.AxisMapping.XYZ;
-        NoiseLayerTable.NoiseStackRef ref = getOrRegisterNoise(nf.noise(), nf.xzScale(), nf.yScale(), mapping);
+        double effectiveYScale = (nf.yScale() == 0.0 && sy != null) ? 1.0 : nf.yScale();
+        NoiseLayerTable.NoiseStackRef ref = getOrRegisterNoise(nf.noise(), nf.xzScale(), effectiveYScale, mapping);
         return bindVar(out, ref.glslFuncName() + "(" + ref.firstOctaveIndex() + ", " + ref.octaveCount()
                 + ", " + px + ", " + py + ", " + pz + ")");
     }
@@ -836,7 +850,8 @@ public final class DensityGlslCompiler {
 
         int range = toC - fromC;
         if (range == 0) {
-            return fmtFloat(fromV);
+            toC = fromC + 1;
+            range = 1;
         }
 
         if (gf.tiling() == TilingMode.CLAMP_TO_EDGE) {
@@ -846,9 +861,17 @@ public final class DensityGlslCompiler {
             return bindVar(out, "(" + fmtFloat(fromV) + " + float(clamp(" + coord + ", " + minC + ", " + maxC + ") - "
                     + fromC + ") * " + fmtFloat(slope) + ")");
         } else if (gf.tiling() == TilingMode.REPEAT) {
-            float slope = (toV - fromV) / (float) range;
-            return bindVar(out, "(" + fmtFloat(fromV) + " + float(imod(" + coord + " - " + fromC + ", " + Math.abs(range)
-                    + ")) * " + fmtFloat(slope) + ")");
+            int absR = Math.abs(range);
+            if (range > 0) {
+                float slope = (toV - fromV) / (float) range;
+                return bindVar(out, "(" + fmtFloat(fromV) + " + float(imod(" + coord + " - " + fromC + ", " + absR
+                        + ")) * " + fmtFloat(slope) + ")");
+            } else {
+                // Signed negative range: vanilla floorMod(coord - fromC, range) wraps in (range, 0]
+                float slope = (toV - fromV) / (float) absR;
+                return bindVar(out, "(" + fmtFloat(fromV) + " + float(imod(" + fromC + " - " + coord + ", " + absR
+                        + ")) * " + fmtFloat(slope) + ")");
+            }
         } else {
             int absR = Math.abs(range);
             int period = 2 * absR;
@@ -872,6 +895,58 @@ public final class DensityGlslCompiler {
         return bindVar(out, expr);
     }
 
+    private void precompile2DDeps(
+            DensityFunction rawFn,
+            String lx, String lz, String wx, String wz,
+            StringBuilder out,
+            Map<DensityFunction, String> localCache,
+            Set<DensityFunction> visited
+    ) {
+        if (rawFn == null) return;
+        DensityFunction fn = unwrap(rawFn);
+        if (!visited.add(fn) || localCache.containsKey(fn)) {
+            return;
+        }
+        if ((fn.domainAxes() & DensityFunction.AXIS_Y) == 0) {
+            compileExpr3D(fn, lx, "0.0", lz, wx, "0", wz, false, out, localCache);
+            return;
+        }
+        if (fn instanceof UnaryFunction uf) {
+            precompile2DDeps(uf.input(), lx, lz, wx, wz, out, localCache, visited);
+        } else if (fn instanceof BinaryFunction bf) {
+            precompile2DDeps(bf.left(), lx, lz, wx, wz, out, localCache, visited);
+            precompile2DDeps(bf.right(), lx, lz, wx, wz, out, localCache, visited);
+        } else if (fn instanceof ClampFunction cf) {
+            precompile2DDeps(cf.input(), lx, lz, wx, wz, out, localCache, visited);
+        } else if (fn instanceof PowFunction pf) {
+            precompile2DDeps(pf.base(), lx, lz, wx, wz, out, localCache, visited);
+        } else if (fn instanceof IntervalSelectFunction isf) {
+            precompile2DDeps(isf.input(), lx, lz, wx, wz, out, localCache, visited);
+            for (DensityFunction child : isf.functions()) {
+                precompile2DDeps(child, lx, lz, wx, wz, out, localCache, visited);
+            }
+        } else if (fn instanceof UpscaleFunction up) {
+            precompile2DDeps(up.input(), lx, lz, wx, wz, out, localCache, visited);
+        } else if (fn instanceof SplineFunction sf) {
+            precompileSpline2DDeps(sf.spline(), lx, lz, wx, wz, out, localCache, visited);
+        }
+    }
+
+    private void precompileSpline2DDeps(
+            CubicSpline<SplineFunction.Coordinate> spline,
+            String lx, String lz, String wx, String wz,
+            StringBuilder out,
+            Map<DensityFunction, String> localCache,
+            Set<DensityFunction> visited
+    ) {
+        if (spline instanceof CubicSpline.Multipoint<SplineFunction.Coordinate> mp) {
+            precompile2DDeps(mp.coordinate().function(), lx, lz, wx, wz, out, localCache, visited);
+            for (CubicSpline<SplineFunction.Coordinate> child : mp.values()) {
+                precompileSpline2DDeps(child, lx, lz, wx, wz, out, localCache, visited);
+            }
+        }
+    }
+
     private String compileFindTopSurface(
             FindTopSurfaceFunction fts,
             String lx, String lz, String wx, String wz,
@@ -882,7 +957,10 @@ public final class DensityGlslCompiler {
         int lower = fts.lowerBound();
         int step = Math.max(1, fts.cellHeight());
 
-        // Compile inner density directly inside the loop body so it reuses all 2D locals from localCache!
+        // Pre-compile any 2D-only sub-DAGs of fts.density() OUTSIDE the Y loop into localCache!
+        precompile2DDeps(fts.density(), lx, lz, wx, wz, out, localCache, Collections.newSetFromMap(new IdentityHashMap<>()));
+
+        // Compile inner density directly inside the loop body so it reuses all hoisted 2D locals!
         String resVar = nextVar();
         String topVar = nextVar();
         String iyVar = "iy_" + (varCounter++);
@@ -893,7 +971,6 @@ public final class DensityGlslCompiler {
                 .append("; ").append(iyVar).append(" >= ").append(lower)
                 .append("; ").append(iyVar).append(" -= ").append(step).append(") {\n");
 
-        // Pre-compile any 2D-only dependencies of fts.density() OUTSIDE the loop via localCache!
         StringBuilder loopBody = new StringBuilder();
         Map<DensityFunction, String> loopCache = new IdentityHashMap<>(localCache);
         String dExpr = compileExpr3D(fts.density(), lx, "float(" + iyVar + ")", lz, wx, iyVar, wz, false, loopBody, loopCache);

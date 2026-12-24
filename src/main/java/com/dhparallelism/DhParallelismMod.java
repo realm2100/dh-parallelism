@@ -36,8 +36,8 @@ public final class DhParallelismMod implements ModInitializer {
             }
         }, "DH-Parallelism-VulkanShutdown"));
 
-        LOGGER.info("DH Parallelism initialized (enabled={}, maxDetailLevel={}, verticalStep={}, computeSlots={}).",
-                config.enabled, config.maxDetailLevel, config.verticalSampleStep, config.computeSlots);
+        LOGGER.info("DH Parallelism initialized (enabled={}, throttle={}, virtualCache={} MB).",
+                config.enabled, config.gpuThrottleMode, config.virtualLodCacheMemoryMb);
     }
 
     public static WorldGeneratorManager getManager() {

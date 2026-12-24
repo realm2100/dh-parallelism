@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import static com.dhparallelism.vulkan.VulkanComputeContext.checkVk;
@@ -36,12 +37,15 @@ public final class VulkanComputePipeline implements AutoCloseable {
     private final VulkanComputeContext.BufferAllocation permsBuffer;
     private final VulkanComputeContext.BufferAllocation biomeTreeBuffer;
     private final VulkanComputeContext.BufferAllocation clayBandsBuffer;
+    private final VulkanComputeContext.BufferAllocation structureAtlasBuffer;
+    private final boolean hasStructureBuffers;
 
     private final int maxTilesPerDispatch;
     private final int gridWidth;
     private final int workgroupSize;
     private final int intsPerColumn;
     private final int paramsBufferInts;
+    private final int structurePieceBufferInts;
 
     private final List<ExecutionSlot> allSlots;
     private final BlockingQueue<ExecutionSlot> availableSlots;
@@ -61,6 +65,26 @@ public final class VulkanComputePipeline implements AutoCloseable {
             int paramsBufferInts
     ) {
         this(context, spirvBytes, permTableData, biomeTreeData, clayBandsData,
+                null, 0,
+                slotCount, gridWidth, WORKGROUP_SIZE, maxTilesPerDispatch, 1 + 2 * maxRunsPerColumn, paramsBufferInts);
+    }
+
+    public VulkanComputePipeline(
+            VulkanComputeContext context,
+            ByteBuffer spirvBytes,
+            int[] permTableData,
+            int[] biomeTreeData,
+            int[] clayBandsData,
+            int[] structureAtlasData,
+            int maxStructurePieceInts,
+            int slotCount,
+            int gridWidth,
+            int maxTilesPerDispatch,
+            int maxRunsPerColumn,
+            int paramsBufferInts
+    ) {
+        this(context, spirvBytes, permTableData, biomeTreeData, clayBandsData,
+                structureAtlasData, maxStructurePieceInts,
                 slotCount, gridWidth, WORKGROUP_SIZE, maxTilesPerDispatch, 1 + 2 * maxRunsPerColumn, paramsBufferInts);
     }
 
@@ -77,23 +101,50 @@ public final class VulkanComputePipeline implements AutoCloseable {
             int intsPerColumn,
             int paramsBufferInts
     ) {
+        this(context, spirvBytes, permTableData, biomeTreeData, clayBandsData,
+                null, 0,
+                slotCount, gridWidth, workgroupSize, maxTilesPerDispatch, intsPerColumn, paramsBufferInts);
+    }
+
+    public VulkanComputePipeline(
+            VulkanComputeContext context,
+            ByteBuffer spirvBytes,
+            int[] permTableData,
+            int[] biomeTreeData,
+            int[] clayBandsData,
+            int[] structureAtlasData,
+            int maxStructurePieceInts,
+            int slotCount,
+            int gridWidth,
+            int workgroupSize,
+            int maxTilesPerDispatch,
+            int intsPerColumn,
+            int paramsBufferInts
+    ) {
         this.context = context;
         this.gridWidth = gridWidth;
         this.workgroupSize = Math.max(1, workgroupSize);
         this.maxTilesPerDispatch = Math.max(1, maxTilesPerDispatch);
         this.intsPerColumn = Math.max(1, intsPerColumn);
         this.paramsBufferInts = Math.max(16, paramsBufferInts);
+        this.hasStructureBuffers = (structureAtlasData != null && structureAtlasData.length > 0 && maxStructurePieceInts > 0);
+        this.structurePieceBufferInts = this.hasStructureBuffers ? maxStructurePieceInts : 0;
 
         VkDevice device = context.getDevice();
 
         // Upload all immutable worldgen tables into fast DEVICE_LOCAL VRAM in ONE batched transfer & fence
+        int[][] staticInputs = this.hasStructureBuffers
+                ? new int[][]{permTableData, biomeTreeData, clayBandsData, structureAtlasData}
+                : new int[][]{permTableData, biomeTreeData, clayBandsData};
         VulkanComputeContext.BufferAllocation[] staticBufs = context.createDeviceLocalBuffersFromInts(
-                new int[][]{permTableData, biomeTreeData, clayBandsData},
+                staticInputs,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
         );
         this.permsBuffer = staticBufs[0];
         this.biomeTreeBuffer = staticBufs[1];
         this.clayBandsBuffer = staticBufs[2];
+        this.structureAtlasBuffer = this.hasStructureBuffers ? staticBufs[3] : null;
+        int bindingCount = this.hasStructureBuffers ? 7 : 5;
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // 1. Shader module
@@ -104,9 +155,9 @@ public final class VulkanComputePipeline implements AutoCloseable {
             checkVk(vkCreateShaderModule(device, moduleInfo, null, pModule), "vkCreateShaderModule");
             this.shaderModule = pModule.get(0);
 
-            // 2. Descriptor set layout (5 storage buffers: perms, biomeTree, clayBands, dispatchParams, outputRuns)
-            VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(5, stack);
-            for (int b = 0; b < 5; b++) {
+            // 2. Descriptor set layout (5 or 7 storage buffers)
+            VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(bindingCount, stack);
+            for (int b = 0; b < bindingCount; b++) {
                 bindings.get(b)
                         .binding(b)
                         .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
@@ -146,7 +197,7 @@ public final class VulkanComputePipeline implements AutoCloseable {
             // 5. Descriptor pool for all slots
             VkDescriptorPoolSize.Buffer poolSize = VkDescriptorPoolSize.calloc(1, stack)
                     .type(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                    .descriptorCount(5 * slotCount);
+                    .descriptorCount(bindingCount * slotCount);
             VkDescriptorPoolCreateInfo poolInfo = VkDescriptorPoolCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
                     .maxSets(slotCount)
@@ -158,19 +209,20 @@ public final class VulkanComputePipeline implements AutoCloseable {
             // 6. Allocate execution slots
             long outputBytes = (long) maxTilesPerDispatch * gridWidth * gridWidth * this.intsPerColumn * Integer.BYTES;
             long paramsBytes = (long) this.paramsBufferInts * Integer.BYTES;
+            long pieceBytes = this.hasStructureBuffers ? ((long) this.structurePieceBufferInts * Integer.BYTES) : 0L;
 
             this.allSlots = new ArrayList<>(slotCount);
             this.availableSlots = new ArrayBlockingQueue<>(slotCount);
 
             for (int i = 0; i < slotCount; i++) {
-                ExecutionSlot slot = createSlot(device, paramsBytes, outputBytes);
+                ExecutionSlot slot = createSlot(device, paramsBytes, outputBytes, pieceBytes);
                 allSlots.add(slot);
                 availableSlots.add(slot);
             }
         }
     }
 
-    private ExecutionSlot createSlot(VkDevice device, long paramsBytes, long outputBytes) {
+    private ExecutionSlot createSlot(VkDevice device, long paramsBytes, long outputBytes, long pieceBytes) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // Allocate descriptor set
             VkDescriptorSetAllocateInfo dsAlloc = VkDescriptorSetAllocateInfo.calloc(stack)
@@ -181,19 +233,31 @@ public final class VulkanComputePipeline implements AutoCloseable {
             checkVk(vkAllocateDescriptorSets(device, dsAlloc, pDs), "vkAllocateDescriptorSets");
             long descriptorSet = pDs.get(0);
 
-            // Create host-mapped params & output buffers (prefer HOST_CACHED for fast CPU readback of output!)
+            // Create host-mapped params, output, and optional structure-pieces buffers
             VulkanComputeContext.BufferAllocation paramsBuf = context.createHostBuffer(
                     paramsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
             VulkanComputeContext.BufferAllocation outputBuf = context.createHostBuffer(
                     outputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+            VulkanComputeContext.BufferAllocation pieceBuf = hasStructureBuffers
+                    ? context.createHostBuffer(pieceBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)
+                    : null;
+            if (pieceBuf != null) {
+                MemoryUtil.memSet(pieceBuf.asByteBuffer(), 0);
+            }
 
-            // Bind all 5 buffers to this slot's descriptor set
-            VulkanComputeContext.BufferAllocation[] bufs = {
-                    permsBuffer, biomeTreeBuffer, clayBandsBuffer, paramsBuf, outputBuf
-            };
-            VkDescriptorBufferInfo.Buffer bufInfos = VkDescriptorBufferInfo.calloc(5, stack);
-            VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(5, stack);
-            for (int b = 0; b < 5; b++) {
+            // Bind 5 or 7 buffers to this slot's descriptor set
+            VulkanComputeContext.BufferAllocation[] bufs = hasStructureBuffers
+                    ? new VulkanComputeContext.BufferAllocation[]{
+                            permsBuffer, biomeTreeBuffer, clayBandsBuffer, paramsBuf, outputBuf,
+                            structureAtlasBuffer, pieceBuf
+                    }
+                    : new VulkanComputeContext.BufferAllocation[]{
+                            permsBuffer, biomeTreeBuffer, clayBandsBuffer, paramsBuf, outputBuf
+                    };
+            int bindingCount = bufs.length;
+            VkDescriptorBufferInfo.Buffer bufInfos = VkDescriptorBufferInfo.calloc(bindingCount, stack);
+            VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(bindingCount, stack);
+            for (int b = 0; b < bindingCount; b++) {
                 bufInfos.get(b)
                         .buffer(bufs[b].buffer())
                         .offset(0)
@@ -233,7 +297,7 @@ public final class VulkanComputePipeline implements AutoCloseable {
             checkVk(vkCreateFence(device, fenceInfo, null, pFence), "vkCreateFence(slot)");
             long fence = pFence.get(0);
 
-            return new ExecutionSlot(cmdPool, cmdBuf, fence, descriptorSet, paramsBuf, outputBuf);
+            return new ExecutionSlot(cmdPool, cmdBuf, fence, descriptorSet, paramsBuf, outputBuf, pieceBuf);
         }
     }
 
@@ -247,6 +311,19 @@ public final class VulkanComputePipeline implements AutoCloseable {
             int widthCols,
             int tileCount,
             Consumer<IntBuffer> paramsWriter,
+            Consumer<IntBuffer> outputReader
+    ) {
+        return dispatchAndRead(widthCols, tileCount, (params, pieces) -> paramsWriter.accept(params), outputReader);
+    }
+
+    /**
+     * Dispatches a compute job with both params SSBO ({@code binding = 3}) and optional per-dispatch
+     * structure pieces SSBO ({@code binding = 6}, {@code null} when unused).
+     */
+    public long dispatchAndRead(
+            int widthCols,
+            int tileCount,
+            BiConsumer<IntBuffer, IntBuffer> paramsAndPiecesWriter,
             Consumer<IntBuffer> outputReader
     ) {
         if (widthCols > gridWidth || tileCount > maxTilesPerDispatch) {
@@ -269,14 +346,19 @@ public final class VulkanComputePipeline implements AutoCloseable {
                 throw new RuntimeException("Interrupted waiting for Vulkan compute slot", e);
             }
 
+            boolean submitted = false;
+            boolean fenceSignaled = false;
             try {
                 if (closed || context.isClosed()) {
                     throw new IllegalStateException("VulkanComputePipeline closed while acquiring slot");
                 }
 
-                // Write dispatch parameters directly into host-mapped SSBO
+                // Write dispatch parameters & optional structure pieces directly into host-mapped SSBOs
                 IntBuffer paramsBuf = slot.paramsBuffer.asIntBuffer();
-                paramsWriter.accept(paramsBuf);
+                IntBuffer piecesBuf = slot.structurePiecesBuffer != null
+                        ? slot.structurePiecesBuffer.asIntBuffer()
+                        : null;
+                paramsAndPiecesWriter.accept(paramsBuf, piecesBuf);
 
                 VkDevice device = context.getDevice();
                 long gpuStartNanos = System.nanoTime();
@@ -324,8 +406,10 @@ public final class VulkanComputePipeline implements AutoCloseable {
                             .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
                             .pCommandBuffers(stack.pointers(slot.commandBuffer));
                     context.submitToComputeQueue(submitInfo, slot.fence);
+                    submitted = true;
 
                     checkVk(vkWaitForFences(device, slot.fence, true, 30_000_000_000L), "vkWaitForFences");
+                    fenceSignaled = true;
                 }
 
                 long gpuElapsedNanos = System.nanoTime() - gpuStartNanos;
@@ -335,7 +419,15 @@ public final class VulkanComputePipeline implements AutoCloseable {
 
                 return gpuElapsedNanos;
             } finally {
-                availableSlots.offer(slot);
+                if (!submitted || fenceSignaled) {
+                    availableSlots.offer(slot);
+                } else {
+                    // Fence did not signal (timeout or device error): retire this slot rather than
+                    // letting another thread reset an in-flight command buffer/fence. close() calls
+                    // vkDeviceWaitIdle() before destroying all slots.
+                    com.dhparallelism.DhParallelismMod.LOGGER.warn(
+                            "Retiring in-flight Vulkan compute slot after fence wait failure");
+                }
             }
         } finally {
             lifecycleLock.readLock().unlock();
@@ -356,6 +448,10 @@ public final class VulkanComputePipeline implements AutoCloseable {
 
     public int getIntsPerColumn() {
         return intsPerColumn;
+    }
+
+    public boolean isClosed() {
+        return closed;
     }
 
     @Override
@@ -380,6 +476,9 @@ public final class VulkanComputePipeline implements AutoCloseable {
                 vkDestroyCommandPool(device, slot.commandPool, null);
                 slot.paramsBuffer.close();
                 slot.outputBuffer.close();
+                if (slot.structurePiecesBuffer != null) {
+                    slot.structurePiecesBuffer.close();
+                }
             }
             vkDestroyDescriptorPool(device, descriptorPool, null);
             vkDestroyPipeline(device, pipeline, null);
@@ -390,6 +489,9 @@ public final class VulkanComputePipeline implements AutoCloseable {
             permsBuffer.close();
             biomeTreeBuffer.close();
             clayBandsBuffer.close();
+            if (structureAtlasBuffer != null) {
+                structureAtlasBuffer.close();
+            }
         } finally {
             lifecycleLock.writeLock().unlock();
         }
@@ -401,6 +503,7 @@ public final class VulkanComputePipeline implements AutoCloseable {
             long fence,
             long descriptorSet,
             VulkanComputeContext.BufferAllocation paramsBuffer,
-            VulkanComputeContext.BufferAllocation outputBuffer
+            VulkanComputeContext.BufferAllocation outputBuffer,
+            VulkanComputeContext.BufferAllocation structurePiecesBuffer
     ) {}
 }

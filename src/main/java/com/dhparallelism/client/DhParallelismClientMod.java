@@ -2,7 +2,6 @@ package com.dhparallelism.client;
 
 import com.dhparallelism.DhParallelismMod;
 import com.dhparallelism.command.DhParallelismCommand;
-import com.dhparallelism.generator.GpuLodWorldGenerator;
 import com.dhparallelism.generator.WorldGeneratorManager;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import net.fabricmc.api.ClientModInitializer;
@@ -14,14 +13,15 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.Minecraft;
-import net.minecraft.commands.arguments.IntegerArgument;
 import net.minecraft.commands.arguments.StringArgument;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 
+import java.util.Locale;
+
 /**
  * Client-only entrypoint registering the auto-fading HUD card, /dhparallelism &amp; /dhp commands,
- * multiplayer seed verification, lookahead pre-generation, and high render distance warnings.
+ * multiplayer seed verification, and disconnect fast-abort hooks.
  */
 public final class DhParallelismClientMod implements ClientModInitializer {
     private static ClientMultiplayerLodManager multiplayerManager;
@@ -38,6 +38,11 @@ public final class DhParallelismClientMod implements ClientModInitializer {
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             DhParallelismLoadingHud.reset();
+            FrameTimeGovernor.reset();
+            WorldGeneratorManager manager = DhParallelismMod.getManager();
+            if (manager != null) {
+                manager.beginDisconnectFastAbort();
+            }
             if (multiplayerManager != null) {
                 multiplayerManager.onDisconnect();
             }
@@ -54,50 +59,18 @@ public final class DhParallelismClientMod implements ClientModInitializer {
             dispatcher.register(buildClientCommandRoot("dhp"));
         });
 
-        DhParallelismMod.LOGGER.info("DH Parallelism client hooks initialized (HUD card, /dhp config, multiplayer seed gen, lookahead buffer).");
+        DhParallelismMod.LOGGER.info("DH Parallelism client hooks initialized (HUD card, /dhp config, multiplayer seed gen).");
     }
 
     private static LiteralArgumentBuilder<FabricClientCommandSource> buildClientCommandRoot(String rootName) {
         return ClientCommands.literal(rootName)
-                .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.formatStatus(m)))
+                .executes(ctx -> withManager(ctx.getSource(), DhParallelismCommand::formatStatus))
                 .then(ClientCommands.literal("status")
-                        .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.formatStatus(m))))
-                .then(ClientCommands.literal("stats")
-                        .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.formatStats(m))))
+                        .executes(ctx -> withManager(ctx.getSource(), DhParallelismCommand::formatStatus)))
                 .then(ClientCommands.literal("toggle")
-                        .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.toggleEnabledAction(m))))
-                .then(ClientCommands.literal("mode")
-                        .then(ClientCommands.literal("fast")
-                                .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.setModeAction(m, false))))
-                        .then(ClientCommands.literal("parity")
-                                .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.setModeAction(m, true)))))
-                .then(ClientCommands.literal("throttle")
-                        .then(ClientCommands.literal("smooth")
-                                .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.setThrottleAction(m, "SMOOTH"))))
-                        .then(ClientCommands.literal("balanced")
-                                .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.setThrottleAction(m, "BALANCED"))))
-                        .then(ClientCommands.literal("fast")
-                                .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.setThrottleAction(m, "FAST"))))
-                        .then(ClientCommands.literal("unlimited")
-                                .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.setThrottleAction(m, "UNLIMITED")))))
-                .then(ClientCommands.literal("detail0")
-                        .then(ClientCommands.literal("zoom")
-                                .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.setDetail0RadiusAction(m, 0))))
-                        .then(ClientCommands.literal("default")
-                                .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.setDetail0RadiusAction(m, -1))))
-                        .then(ClientCommands.argument("radiusChunks", IntegerArgument.integer(4, 128))
-                                .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.setDetail0RadiusAction(
-                                        m, IntegerArgument.getInteger(ctx, "radiusChunks"))))))
-                .then(ClientCommands.literal("reset")
-                        .executes(ctx -> withManager(ctx.getSource(), m -> DhParallelismCommand.resetMetricsAction(m))))
-                .then(ClientCommands.literal("benchmark")
-                        .executes(ctx -> runClientBenchmark(ctx.getSource(), 0, 8))
-                        .then(ClientCommands.argument("detailLevel", IntegerArgument.integer(0, 4))
-                                .executes(ctx -> runClientBenchmark(
-                                        ctx.getSource(),
-                                        IntegerArgument.getInteger(ctx, "detailLevel"),
-                                        8
-                                ))))
+                        .executes(ctx -> withManager(ctx.getSource(), DhParallelismCommand::toggleEnabledAction)))
+                .then(ClientCommands.literal("clearcache")
+                        .executes(ctx -> withManager(ctx.getSource(), DhParallelismCommand::clearVirtualCacheAction)))
                 .then(ClientCommands.literal("config")
                         .executes(ctx -> {
                             Minecraft mc = ctx.getSource().getClient();
@@ -106,12 +79,22 @@ public final class DhParallelismClientMod implements ClientModInitializer {
                         }))
                 .then(ClientCommands.literal("clearlods")
                         .executes(ctx -> {
-                            multiplayerManager.handleClearLodsCommand(ctx.getSource().getClient(), false);
+                            multiplayerManager.handleClearLodsCommand(ctx.getSource().getClient(), null);
                             return 1;
                         })
-                        .then(ClientCommands.literal("all")
+                        .then(ClientCommands.argument("dimension", StringArgument.greedyString())
+                                .suggests((ctx, builder) -> {
+                                    for (String option : multiplayerManager.getClearLodsDimensionSuggestions()) {
+                                        if (option.toLowerCase(Locale.ROOT)
+                                                .startsWith(builder.getRemainingLowerCase())) {
+                                            builder.suggest(option);
+                                        }
+                                    }
+                                    return builder.buildFuture();
+                                })
                                 .executes(ctx -> {
-                                    multiplayerManager.handleClearLodsCommand(ctx.getSource().getClient(), true);
+                                    String dimArg = StringArgument.getString(ctx, "dimension");
+                                    multiplayerManager.handleClearLodsCommand(ctx.getSource().getClient(), dimArg);
                                     return 1;
                                 })))
                 .then(ClientCommands.literal("seed")
@@ -143,38 +126,16 @@ public final class DhParallelismClientMod implements ClientModInitializer {
 
     @FunctionalInterface
     private interface ManagerAction {
-        String run(WorldGeneratorManager manager);
+        Component run(WorldGeneratorManager manager);
     }
 
     private static int withManager(FabricClientCommandSource source, ManagerAction action) {
         WorldGeneratorManager manager = DhParallelismMod.getManager();
         if (manager == null) {
-            source.sendError(Component.literal("[DH Parallelism] Generator manager is not initialized."));
+            source.sendError(Component.translatable("dhparallelism.cmd.not_initialized"));
             return 0;
         }
-        source.sendFeedback(Component.literal(action.run(manager)));
-        return 1;
-    }
-
-    private static int runClientBenchmark(FabricClientCommandSource source, int detailLevel, int batches) {
-        WorldGeneratorManager manager = DhParallelismMod.getManager();
-        if (manager == null) {
-            source.sendError(Component.literal("[DH Parallelism] Generator manager is not initialized."));
-            return 0;
-        }
-        Minecraft mc = source.getClient();
-        String dimId = (mc != null && mc.level != null)
-                ? mc.level.dimension().identifier().toString()
-                : "minecraft:overworld";
-        GpuLodWorldGenerator gen = manager.getGeneratorFor(dimId);
-        if (gen == null) {
-            source.sendError(Component.literal("[DH Parallelism] No active GPU generator for dimension " + dimId));
-            return 0;
-        }
-        source.sendFeedback(Component.literal(
-                "[DH Parallelism] Running GPU benchmark for " + dimId + " (detailLevel=" + detailLevel + ")..."));
-        String result = DhParallelismCommand.formatBenchmarkResult(gen.runGpuBenchmark(batches, detailLevel));
-        source.sendFeedback(Component.literal(result));
+        source.sendFeedback(action.run(manager));
         return 1;
     }
 

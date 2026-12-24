@@ -96,6 +96,9 @@ public final class VulkanComputeContext implements AutoCloseable {
             checkVk(vkCreateInstance(createInfo, null, pInstance), "vkCreateInstance");
             VkInstance instance = new VkInstance(pInstance.get(0), createInfo);
 
+            VkDevice device = null;
+            VkPhysicalDeviceMemoryProperties memProps = null;
+            long pipelineCache = VK_NULL_HANDLE;
             try {
                 IntBuffer deviceCount = stack.mallocInt(1);
                 checkVk(vkEnumeratePhysicalDevices(instance, deviceCount, null), "vkEnumeratePhysicalDevices(count)");
@@ -150,7 +153,6 @@ public final class VulkanComputeContext implements AutoCloseable {
                         && supportsDeviceExtension(chosenDevice, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
                 boolean hasPortabilitySubset = supportsDeviceExtension(chosenDevice, KHR_PORTABILITY_SUBSET);
 
-                VkDevice device = null;
                 boolean lowGlobalPriorityEnabled = false;
 
                 // Request LOW global queue priority so background compute dispatches never starve Minecraft's render frames
@@ -223,10 +225,10 @@ public final class VulkanComputeContext implements AutoCloseable {
                 vkGetDeviceQueue(device, chosenQueueFamily, 0, pQueue);
                 VkQueue computeQueue = new VkQueue(pQueue.get(0), device);
 
-                VkPhysicalDeviceMemoryProperties memProps = VkPhysicalDeviceMemoryProperties.calloc();
+                memProps = VkPhysicalDeviceMemoryProperties.calloc();
                 vkGetPhysicalDeviceMemoryProperties(chosenDevice, memProps);
 
-                long pipelineCache = createPipelineCache(device);
+                pipelineCache = createPipelineCache(device);
 
                 DhParallelismMod.LOGGER.info(
                         "Selected Vulkan compute GPU: {} ({}) on queue family {} [lowGlobalPriority={}]",
@@ -237,6 +239,15 @@ public final class VulkanComputeContext implements AutoCloseable {
                         chosenQueueFamily, chosenName, chosenType, lowGlobalPriorityEnabled, memProps, pipelineCache
                 );
             } catch (Throwable t) {
+                if (pipelineCache != VK_NULL_HANDLE && device != null) {
+                    vkDestroyPipelineCache(device, pipelineCache, null);
+                }
+                if (memProps != null) {
+                    memProps.free();
+                }
+                if (device != null) {
+                    vkDestroyDevice(device, null);
+                }
                 vkDestroyInstance(instance, null);
                 throw t;
             }
@@ -510,30 +521,38 @@ public final class VulkanComputeContext implements AutoCloseable {
             LongBuffer pBuffer = stack.mallocLong(1);
             checkVk(vkCreateBuffer(device, bufferInfo, null, pBuffer), "vkCreateBuffer");
             long buffer = pBuffer.get(0);
+            long memory = VK_NULL_HANDLE;
+            try {
+                VkMemoryRequirements memReqs = VkMemoryRequirements.calloc(stack);
+                vkGetBufferMemoryRequirements(device, buffer, memReqs);
 
-            VkMemoryRequirements memReqs = VkMemoryRequirements.calloc(stack);
-            vkGetBufferMemoryRequirements(device, buffer, memReqs);
+                int required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                int preferred = preferCached ? (required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : required;
+                int memType = findMemoryType(memReqs.memoryTypeBits(), required, preferred);
 
-            int required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            int preferred = preferCached ? (required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : required;
-            int memType = findMemoryType(memReqs.memoryTypeBits(), required, preferred);
+                VkMemoryAllocateInfo allocInfo = VkMemoryAllocateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
+                        .allocationSize(memReqs.size())
+                        .memoryTypeIndex(memType);
 
-            VkMemoryAllocateInfo allocInfo = VkMemoryAllocateInfo.calloc(stack)
-                    .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
-                    .allocationSize(memReqs.size())
-                    .memoryTypeIndex(memType);
+                LongBuffer pMemory = stack.mallocLong(1);
+                checkVk(vkAllocateMemory(device, allocInfo, null, pMemory), "vkAllocateMemory");
+                memory = pMemory.get(0);
 
-            LongBuffer pMemory = stack.mallocLong(1);
-            checkVk(vkAllocateMemory(device, allocInfo, null, pMemory), "vkAllocateMemory");
-            long memory = pMemory.get(0);
+                checkVk(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory");
 
-            checkVk(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory");
+                PointerBuffer pMapped = stack.mallocPointer(1);
+                checkVk(vkMapMemory(device, memory, 0, allocSize, 0, pMapped), "vkMapMemory");
+                long mappedAddr = pMapped.get(0);
 
-            PointerBuffer pMapped = stack.mallocPointer(1);
-            checkVk(vkMapMemory(device, memory, 0, allocSize, 0, pMapped), "vkMapMemory");
-            long mappedAddr = pMapped.get(0);
-
-            return new BufferAllocation(device, buffer, memory, allocSize, mappedAddr);
+                return new BufferAllocation(device, buffer, memory, allocSize, mappedAddr);
+            } catch (Throwable t) {
+                vkDestroyBuffer(device, buffer, null);
+                if (memory != VK_NULL_HANDLE) {
+                    vkFreeMemory(device, memory, null);
+                }
+                throw t;
+            }
         }
     }
 
@@ -549,27 +568,35 @@ public final class VulkanComputeContext implements AutoCloseable {
             LongBuffer pBuffer = stack.mallocLong(1);
             checkVk(vkCreateBuffer(device, bufferInfo, null, pBuffer), "vkCreateBuffer(deviceLocal)");
             long buffer = pBuffer.get(0);
+            long memory = VK_NULL_HANDLE;
+            try {
+                VkMemoryRequirements memReqs = VkMemoryRequirements.calloc(stack);
+                vkGetBufferMemoryRequirements(device, buffer, memReqs);
 
-            VkMemoryRequirements memReqs = VkMemoryRequirements.calloc(stack);
-            vkGetBufferMemoryRequirements(device, buffer, memReqs);
+                int memType = findMemoryType(
+                        memReqs.memoryTypeBits(),
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                );
 
-            int memType = findMemoryType(
-                    memReqs.memoryTypeBits(),
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-            );
+                VkMemoryAllocateInfo allocInfo = VkMemoryAllocateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
+                        .allocationSize(memReqs.size())
+                        .memoryTypeIndex(memType);
 
-            VkMemoryAllocateInfo allocInfo = VkMemoryAllocateInfo.calloc(stack)
-                    .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
-                    .allocationSize(memReqs.size())
-                    .memoryTypeIndex(memType);
+                LongBuffer pMemory = stack.mallocLong(1);
+                checkVk(vkAllocateMemory(device, allocInfo, null, pMemory), "vkAllocateMemory(deviceLocal)");
+                memory = pMemory.get(0);
 
-            LongBuffer pMemory = stack.mallocLong(1);
-            checkVk(vkAllocateMemory(device, allocInfo, null, pMemory), "vkAllocateMemory(deviceLocal)");
-            long memory = pMemory.get(0);
-
-            checkVk(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory(deviceLocal)");
-            return new BufferAllocation(device, buffer, memory, allocSize, MemoryUtil.NULL);
+                checkVk(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory(deviceLocal)");
+                return new BufferAllocation(device, buffer, memory, allocSize, MemoryUtil.NULL);
+            } catch (Throwable t) {
+                vkDestroyBuffer(device, buffer, null);
+                if (memory != VK_NULL_HANDLE) {
+                    vkFreeMemory(device, memory, null);
+                }
+                throw t;
+            }
         }
     }
 
@@ -599,8 +626,13 @@ public final class VulkanComputeContext implements AutoCloseable {
             IntBuffer stagingInts = staging.asIntBuffer();
             for (int i = 0; i < count; i++) {
                 int[] data = datasets[i];
+                int intOffset = (int) (stagingOffsets[i] / Integer.BYTES);
                 if (data.length > 0) {
-                    stagingInts.put((int) (stagingOffsets[i] / Integer.BYTES), data, 0, data.length);
+                    stagingInts.put(intOffset, data, 0, data.length);
+                }
+                int totalInts = (int) (sizes[i] / Integer.BYTES);
+                for (int z = data.length; z < totalInts; z++) {
+                    stagingInts.put(intOffset + z, 0);
                 }
                 dsts[i] = createDeviceLocalBuffer(sizes[i], usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             }

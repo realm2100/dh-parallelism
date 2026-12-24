@@ -29,7 +29,7 @@
     "minecraft": "~${minecraft_version}",
     "java": ">=25",
     "fabric-api": "*",
-    "distanthorizons": "*"
+    "distanthorizons": ">=3.4.0 <3.7.0"
   },
   "suggests": {
     "modmenu": "*"

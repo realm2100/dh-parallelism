@@ -14,6 +14,9 @@ import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.FeatureSorter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ChorusFlowerBlock;
+import net.minecraft.world.level.block.PipeBlock;
+import net.minecraft.world.level.block.VineBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
 import net.minecraft.world.level.levelgen.blockpredicates.MatchingBlocksPredicate;
@@ -21,6 +24,8 @@ import net.minecraft.world.level.levelgen.blockpredicates.MatchingFluidsPredicat
 import net.minecraft.world.level.levelgen.feature.*;
 import net.minecraft.world.level.levelgen.feature.foliageplacers.*;
 import net.minecraft.world.level.levelgen.feature.stateproviders.*;
+import net.minecraft.world.level.levelgen.feature.treedecorators.LeaveVineDecorator;
+import net.minecraft.world.level.levelgen.feature.treedecorators.TreeDecorator;
 import net.minecraft.world.level.levelgen.feature.trunkplacers.*;
 import net.minecraft.world.level.levelgen.placement.*;
 
@@ -44,6 +49,9 @@ public final class DeterministicFeatureCompiler {
     private static final int MAX_DISKS = 16;
     private static final int MAX_SPIKES = 8;
     private static final int MAX_TREES = 32;
+    private static final int MAX_CHORUS = 4;
+    private static final int MAX_LAKES = 8;
+    private static final int MAX_DELTAS = 4;
     private static final int MAX_TREE_BRANCHES = 6;
 
     // Disk target block class bits (aligned with MaterialRuleGlslCompiler.classifyDiskBlockClass)
@@ -78,6 +86,38 @@ public final class DeterministicFeatureCompiler {
 
     public record SpikeSpec(int stepIdx, int featureIdx, int count, int blockId) {}
 
+    public record ChorusSpec(
+            int stepIdx,
+            int featureIdx,
+            int countMin,
+            int countMax,
+            int plantBlockId,
+            int[] plantStateIds,
+            int flowerBlockId,
+            int endStoneBlockId
+    ) {}
+
+    public record LakeSpec(
+            int stepIdx,
+            int featureIdx,
+            int rarityChance,
+            int fluidBlockId,
+            int barrierBlockId,
+            boolean isLava,
+            boolean isSurfaceOnly
+    ) {}
+
+    public record DeltaSpec(
+            int stepIdx,
+            int featureIdx,
+            int contentsBlockId,
+            int rimBlockId,
+            int sizeMin,
+            int sizeMax,
+            int rimMin,
+            int rimMax
+    ) {}
+
     public record TreeBranch(
             float chance, // < 0 for default branch
             int style,    // 0=skip/fallen, 1=oak/birch, 2=spruce/pine, 3=giant2x2_spruce, 4=acacia, 5=dark_oak2x2, 6=cherry, 7=mangrove, 8=jungle1x1, 9=giant2x2_jungle, 10=fancy_oak, 11=bush
@@ -106,19 +146,38 @@ public final class DeterministicFeatureCompiler {
             List<DiskSpec> disks,
             List<SpikeSpec> spikes,
             List<TreePlacementSpec> trees,
+            List<ChorusSpec> chorus,
+            List<LakeSpec> lakes,
+            List<DeltaSpec> deltas,
             int[] biomeBergMasks,
             int[] biomeDiskMasks,
             int[] biomeSpikeMasks,
             int[] biomeTreeMasks,
+            int[] biomeChorusMasks,
+            int[] biomeLakeMasks,
+            int[] biomeDeltaMasks,
             String glslSource
     ) {
+        public boolean hasChorus() {
+            return !chorus.isEmpty();
+        }
+
+        public boolean hasLakes() {
+            return !lakes.isEmpty();
+        }
+
+        public boolean hasDeltas() {
+            return !deltas.isEmpty();
+        }
+
         public static CompiledFeatures empty(int biomeCount) {
             int n = Math.max(1, biomeCount);
             return new CompiledFeatures(
-                    List.of(), List.of(), List.of(), List.of(),
-                    new int[n], new int[n], new int[n], new int[n],
-                    emitGlsl(List.of(), List.of(), List.of(), List.of(),
-                            new int[n], new int[n], new int[n], new int[n])
+                    List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                    new int[n], new int[n], new int[n], new int[n], new int[n], new int[n], new int[n],
+                    emitGlsl(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                            new int[n], new int[n], new int[n], new int[n], new int[n], new int[n], new int[n],
+                            new int[4])
             );
         }
     }
@@ -156,11 +215,20 @@ public final class DeterministicFeatureCompiler {
         Map<Long, Integer> spikeKeyToIdx = new HashMap<>();
         List<TreePlacementSpec> treeSpecs = new ArrayList<>();
         Map<Long, Integer> treeKeyToIdx = new HashMap<>();
+        List<ChorusSpec> chorusSpecs = new ArrayList<>();
+        Map<Long, Integer> chorusKeyToIdx = new HashMap<>();
+        List<LakeSpec> lakeSpecs = new ArrayList<>();
+        Map<Long, Integer> lakeKeyToIdx = new HashMap<>();
+        List<DeltaSpec> deltaSpecs = new ArrayList<>();
+        Map<Long, Integer> deltaKeyToIdx = new HashMap<>();
 
         int[] biomeBergMasks = new int[biomeCount];
         int[] biomeDiskMasks = new int[biomeCount];
         int[] biomeSpikeMasks = new int[biomeCount];
         int[] biomeTreeMasks = new int[biomeCount];
+        int[] biomeChorusMasks = new int[biomeCount];
+        int[] biomeLakeMasks = new int[biomeCount];
+        int[] biomeDeltaMasks = new int[biomeCount];
 
         List<Holder<Biome>> palette = compiledBiomes.biomePalette();
         for (int biomeId = 0; biomeId < palette.size(); biomeId++) {
@@ -216,6 +284,45 @@ public final class DeterministicFeatureCompiler {
                         if (idx != null) {
                             biomeSpikeMasks[biomeId] |= (1 << idx);
                         }
+                    } else if (feat instanceof ChorusPlantFeature) {
+                        Integer idx = chorusKeyToIdx.get(key);
+                        if (idx == null && chorusSpecs.size() < MAX_CHORUS) {
+                            ChorusSpec spec = parseChorus(stepIdx, featureIdx, pf, blockInterner);
+                            if (spec != null) {
+                                idx = chorusSpecs.size();
+                                chorusSpecs.add(spec);
+                                chorusKeyToIdx.put(key, idx);
+                            }
+                        }
+                        if (idx != null) {
+                            biomeChorusMasks[biomeId] |= (1 << idx);
+                        }
+                    } else if (feat instanceof LakeFeature lake) {
+                        Integer idx = lakeKeyToIdx.get(key);
+                        if (idx == null && lakeSpecs.size() < MAX_LAKES) {
+                            LakeSpec spec = parseLake(stepIdx, featureIdx, pf, lake, blockInterner);
+                            if (spec != null) {
+                                idx = lakeSpecs.size();
+                                lakeSpecs.add(spec);
+                                lakeKeyToIdx.put(key, idx);
+                            }
+                        }
+                        if (idx != null) {
+                            biomeLakeMasks[biomeId] |= (1 << idx);
+                        }
+                    } else if (feat instanceof DeltaFeature delta) {
+                        Integer idx = deltaKeyToIdx.get(key);
+                        if (idx == null && deltaSpecs.size() < MAX_DELTAS) {
+                            DeltaSpec spec = parseDelta(stepIdx, featureIdx, delta, blockInterner);
+                            if (spec != null) {
+                                idx = deltaSpecs.size();
+                                deltaSpecs.add(spec);
+                                deltaKeyToIdx.put(key, idx);
+                            }
+                        }
+                        if (idx != null) {
+                            biomeDeltaMasks[biomeId] |= (1 << idx);
+                        }
                     } else if (isTreeFeatureRoot(feat)) {
                         Integer idx = treeKeyToIdx.get(key);
                         if (idx == null && treeSpecs.size() < MAX_TREES) {
@@ -234,17 +341,32 @@ public final class DeterministicFeatureCompiler {
             }
         }
 
-        String glsl = emitGlsl(bergSpecs, diskSpecs, spikeSpecs, treeSpecs,
-                biomeBergMasks, biomeDiskMasks, biomeSpikeMasks, biomeTreeMasks);
+        int[] vineIds = new int[4];
+        if (!treeSpecs.isEmpty()) {
+            vineIds[0] = blockInterner.applyAsInt(Blocks.VINE.defaultBlockState().setValue(VineBlock.NORTH, true));
+            vineIds[1] = blockInterner.applyAsInt(Blocks.VINE.defaultBlockState().setValue(VineBlock.EAST, true));
+            vineIds[2] = blockInterner.applyAsInt(Blocks.VINE.defaultBlockState().setValue(VineBlock.SOUTH, true));
+            vineIds[3] = blockInterner.applyAsInt(Blocks.VINE.defaultBlockState().setValue(VineBlock.WEST, true));
+        }
+
+        String glsl = emitGlsl(bergSpecs, diskSpecs, spikeSpecs, treeSpecs, chorusSpecs, lakeSpecs, deltaSpecs,
+                biomeBergMasks, biomeDiskMasks, biomeSpikeMasks, biomeTreeMasks, biomeChorusMasks,
+                biomeLakeMasks, biomeDeltaMasks, vineIds);
         return new CompiledFeatures(
                 List.copyOf(bergSpecs),
                 List.copyOf(diskSpecs),
                 List.copyOf(spikeSpecs),
                 List.copyOf(treeSpecs),
+                List.copyOf(chorusSpecs),
+                List.copyOf(lakeSpecs),
+                List.copyOf(deltaSpecs),
                 biomeBergMasks,
                 biomeDiskMasks,
                 biomeSpikeMasks,
                 biomeTreeMasks,
+                biomeChorusMasks,
+                biomeLakeMasks,
+                biomeDeltaMasks,
                 glsl
         );
     }
@@ -275,6 +397,46 @@ public final class DeterministicFeatureCompiler {
         }
         int iceBlk = blockInterner.applyAsInt(iceberg.state());
         return new IcebergSpec(stepIdx, featureIdx, rarity, iceBlk);
+    }
+
+    private static ChorusSpec parseChorus(
+            int stepIdx, int featureIdx, PlacedFeature pf,
+            ToIntFunction<BlockState> blockInterner
+    ) {
+        int countMin = 0;
+        int countMax = 4;
+        for (PlacementModifier mod : pf.placement()) {
+            if (mod instanceof CountPlacement cp) {
+                IntProvider ip = cp.count();
+                if (ip instanceof UniformInt ui) {
+                    countMin = Math.max(0, ui.minInclusive());
+                    countMax = Math.max(countMin, ui.maxInclusive());
+                } else if (ip instanceof ConstantInt ci) {
+                    countMin = Math.max(0, ci.value());
+                    countMax = countMin;
+                } else {
+                    countMin = Math.max(0, ip.minInclusive());
+                    countMax = Math.max(countMin, ip.maxInclusive());
+                }
+            }
+        }
+        BlockState basePlant = Blocks.CHORUS_PLANT.defaultBlockState();
+        int[] plantStateIds = new int[64];
+        for (int mask = 0; mask < 64; mask++) {
+            BlockState connected = basePlant
+                    .setValue(PipeBlock.NORTH, (mask & 1) != 0)
+                    .setValue(PipeBlock.EAST, (mask & 2) != 0)
+                    .setValue(PipeBlock.SOUTH, (mask & 4) != 0)
+                    .setValue(PipeBlock.WEST, (mask & 8) != 0)
+                    .setValue(PipeBlock.UP, (mask & 16) != 0)
+                    .setValue(PipeBlock.DOWN, (mask & 32) != 0);
+            plantStateIds[mask] = blockInterner.applyAsInt(connected);
+        }
+        int plantBlk = plantStateIds[0];
+        int flowerBlk = blockInterner.applyAsInt(
+                Blocks.CHORUS_FLOWER.defaultBlockState().setValue(ChorusFlowerBlock.AGE, ChorusFlowerBlock.DEAD_AGE));
+        int endStoneBlk = blockInterner.applyAsInt(Blocks.END_STONE.defaultBlockState());
+        return new ChorusSpec(stepIdx, featureIdx, countMin, countMax, plantBlk, plantStateIds, flowerBlk, endStoneBlk);
     }
 
     private static DiskSpec parseDisk(
@@ -362,6 +524,59 @@ public final class DeterministicFeatureCompiler {
         }
         int blockId = blockInterner.applyAsInt(spike.state());
         return new SpikeSpec(stepIdx, featureIdx, count, blockId);
+    }
+
+    private static LakeSpec parseLake(
+            int stepIdx, int featureIdx, PlacedFeature pf, LakeFeature lake,
+            ToIntFunction<BlockState> blockInterner
+    ) {
+        int rarity = 1;
+        boolean hasInSquare = false;
+        boolean hasHeightmap = false;
+        boolean isUndergroundOnly = false;
+        for (PlacementModifier mod : pf.placement()) {
+            if (mod instanceof RarityFilter rf) {
+                rarity = Math.max(1, rf.chance());
+            } else if (mod instanceof InSquarePlacement) {
+                hasInSquare = true;
+            } else if (mod instanceof HeightmapPlacement) {
+                hasHeightmap = true;
+            } else if (mod instanceof SurfaceRelativeThresholdFilter || mod instanceof EnvironmentScanPlacement) {
+                // Skip underground-only lakes (e.g. lake_lava_underground uses SurfaceRelativeThresholdFilter(max=-5) + EnvironmentScan)
+                isUndergroundOnly = true;
+            }
+        }
+        if (!hasInSquare || !hasHeightmap || isUndergroundOnly) {
+            return null;
+        }
+        BlockState fluidState = resolvePrimaryState(lake.fluid().value());
+        if (fluidState == null || fluidState.isAir()) {
+            return null;
+        }
+        BlockState barrierState = resolvePrimaryState(lake.barrier().value());
+        int fluidId = blockInterner.applyAsInt(fluidState);
+        int barrierId = (barrierState != null && !barrierState.isAir())
+                ? blockInterner.applyAsInt(barrierState) : 0;
+        boolean isLava = fluidState.is(Blocks.LAVA);
+        return new LakeSpec(stepIdx, featureIdx, rarity, fluidId, barrierId, isLava, true);
+    }
+
+    private static DeltaSpec parseDelta(
+            int stepIdx, int featureIdx, DeltaFeature delta,
+            ToIntFunction<BlockState> blockInterner
+    ) {
+        BlockState contents = delta.contents();
+        if (contents == null || contents.isAir()) {
+            return null;
+        }
+        BlockState rim = delta.rim();
+        int contentsId = blockInterner.applyAsInt(contents);
+        int rimId = (rim != null && !rim.isAir()) ? blockInterner.applyAsInt(rim) : 0;
+        int sizeMin = Math.max(1, delta.size().minInclusive());
+        int sizeMax = Math.max(sizeMin, delta.size().maxInclusive());
+        int rimMin = Math.max(0, delta.rimSize().minInclusive());
+        int rimMax = Math.max(rimMin, delta.rimSize().maxInclusive());
+        return new DeltaSpec(stepIdx, featureIdx, contentsId, rimId, sizeMin, sizeMax, rimMin, rimMax);
     }
 
     private static boolean isTreeFeatureRoot(Feature feat) {
@@ -466,8 +681,10 @@ public final class DeterministicFeatureCompiler {
             }
             defaultBranch = parseTreeBranch(-1.0f, rsf.defaultFeature().value().feature().value(), blockInterner);
         } else if (feat instanceof RandomBooleanSelectorFeature rbsf) {
-            branches.add(parseTreeBranch(0.5f, rbsf.featureTrue().value().feature().value(), blockInterner));
-            defaultBranch = parseTreeBranch(-1.0f, rbsf.featureFalse().value().feature().value(), blockInterner);
+            // wgrNextFloat(r) < 0.5 tests MSB bit 63 == 0, whereas vanilla nextBoolean() tests bit 63 == 1;
+            // map featureFalse to < 0.5 and featureTrue to default (>= 0.5) for bit-exact parity!
+            branches.add(parseTreeBranch(0.5f, rbsf.featureFalse().value().feature().value(), blockInterner));
+            defaultBranch = parseTreeBranch(-1.0f, rbsf.featureTrue().value().feature().value(), blockInterner);
         } else {
             return null;
         }
@@ -518,11 +735,18 @@ public final class DeterministicFeatureCompiler {
         int randA = readIntField(FIELD_TRUNK_RAND_A, tp, 2);
         int randB = readIntField(FIELD_TRUNK_RAND_B, tp, 0);
 
-        int style = classifyTreeStyle(tp, fp, leafState);
+        boolean hasLeaveVines = false;
+        for (TreeDecorator dec : tf.decorators()) {
+            if (dec instanceof LeaveVineDecorator) {
+                hasLeaveVines = true;
+                break;
+            }
+        }
+        int style = classifyTreeStyle(tp, fp, leafState, hasLeaveVines);
         return new TreeBranch(chance, style, trunkId, leafId, baseH, randA, randB);
     }
 
-    private static int classifyTreeStyle(TrunkPlacer tp, FoliagePlacer fp, BlockState leafState) {
+    private static int classifyTreeStyle(TrunkPlacer tp, FoliagePlacer fp, BlockState leafState, boolean hasLeaveVines) {
         if (fp instanceof BushFoliagePlacer) return 11;
         if (tp instanceof MegaJungleTrunkPlacer || fp instanceof MegaJungleFoliagePlacer) return 9;
         if (tp instanceof GiantTrunkPlacer || fp instanceof MegaPineFoliagePlacer) return 3;
@@ -533,7 +757,8 @@ public final class DeterministicFeatureCompiler {
         if (tp instanceof FancyTrunkPlacer || fp instanceof FancyFoliagePlacer) return 10;
         if (fp instanceof SpruceFoliagePlacer || fp instanceof PineFoliagePlacer) return 2;
         if (leafState.is(Blocks.JUNGLE_LEAVES)) return 8;
-        return 1; // Oak / Birch / Poplar / Swamp Oak
+        if (hasLeaveVines && leafState.is(Blocks.OAK_LEAVES)) return 14; // Swamp Oak (7x7 canopy + hanging vines!)
+        return 1; // Oak / Birch / Poplar
     }
 
     private static BlockState resolvePrimaryState(BlockStateProvider provider) {
@@ -604,29 +829,80 @@ public final class DeterministicFeatureCompiler {
             List<DiskSpec> diskSpecs,
             List<SpikeSpec> spikeSpecs,
             List<TreePlacementSpec> treeSpecs,
+            List<ChorusSpec> chorusSpecs,
+            List<LakeSpec> lakeSpecs,
+            List<DeltaSpec> deltaSpecs,
             int[] biomeBergMasks,
             int[] biomeDiskMasks,
             int[] biomeSpikeMasks,
-            int[] biomeTreeMasks
+            int[] biomeTreeMasks,
+            int[] biomeChorusMasks,
+            int[] biomeLakeMasks,
+            int[] biomeDeltaMasks,
+            int[] vineIds
     ) {
         int biomeCount = Math.max(1, biomeBergMasks.length);
         StringBuilder sb = new StringBuilder(16384);
+
+        // 0. Cardinal hanging vine block IDs (for Swamp Oak & Jungle tree LeaveVineDecorator)
+        sb.append("const uint BLOCK_VINE_N = ").append(vineIds[0]).append("u;\n");
+        sb.append("const uint BLOCK_VINE_E = ").append(vineIds[1]).append("u;\n");
+        sb.append("const uint BLOCK_VINE_S = ").append(vineIds[2]).append("u;\n");
+        sb.append("const uint BLOCK_VINE_W = ").append(vineIds[3]).append("u;\n");
 
         // 1. Per-biome deterministic feature bitmasks
         sb.append("const int DET_BERG_SPEC_COUNT = ").append(bergSpecs.size()).append(";\n");
         sb.append("const int DET_DISK_SPEC_COUNT = ").append(diskSpecs.size()).append(";\n");
         sb.append("const int DET_SPIKE_SPEC_COUNT = ").append(spikeSpecs.size()).append(";\n");
-        sb.append("const int DET_TREE_SPEC_COUNT = ").append(treeSpecs.size()).append(";\n\n");
+        sb.append("const int DET_TREE_SPEC_COUNT = ").append(treeSpecs.size()).append(";\n");
+        sb.append("const int DET_CHORUS_SPEC_COUNT = ").append(chorusSpecs.size()).append(";\n");
+        sb.append("const int DET_LAKE_SPEC_COUNT = ").append(lakeSpecs.size()).append(";\n");
+        sb.append("const int DET_DELTA_SPEC_COUNT = ").append(deltaSpecs.size()).append(";\n\n");
 
         emitUintTable(sb, "BIOME_DET_BERG_MASK", biomeBergMasks, biomeCount);
         emitUintTable(sb, "BIOME_DET_DISK_MASK", biomeDiskMasks, biomeCount);
         emitUintTable(sb, "BIOME_DET_SPIKE_MASK", biomeSpikeMasks, biomeCount);
         emitUintTable(sb, "BIOME_DET_TREE_MASK", biomeTreeMasks, biomeCount);
+        emitUintTable(sb, "BIOME_DET_CHORUS_MASK", biomeChorusMasks, biomeCount);
+        emitUintTable(sb, "BIOME_DET_LAKE_MASK", biomeLakeMasks, biomeCount);
+        emitUintTable(sb, "BIOME_DET_DELTA_MASK", biomeDeltaMasks, biomeCount);
 
         sb.append("uint getBiomeDetBergMask(uint b) { return BIOME_DET_BERG_MASK[min(b, ").append(biomeCount - 1).append("u)]; }\n");
         sb.append("uint getBiomeDetDiskMask(uint b) { return BIOME_DET_DISK_MASK[min(b, ").append(biomeCount - 1).append("u)]; }\n");
         sb.append("uint getBiomeDetSpikeMask(uint b) { return BIOME_DET_SPIKE_MASK[min(b, ").append(biomeCount - 1).append("u)]; }\n");
-        sb.append("uint getBiomeDetTreeMask(uint b) { return BIOME_DET_TREE_MASK[min(b, ").append(biomeCount - 1).append("u)]; }\n\n");
+        sb.append("uint getBiomeDetTreeMask(uint b) { return BIOME_DET_TREE_MASK[min(b, ").append(biomeCount - 1).append("u)]; }\n");
+        sb.append("uint getBiomeDetChorusMask(uint b) { return BIOME_DET_CHORUS_MASK[min(b, ").append(biomeCount - 1).append("u)]; }\n");
+        sb.append("uint getBiomeDetLakeMask(uint b) { return BIOME_DET_LAKE_MASK[min(b, ").append(biomeCount - 1).append("u)]; }\n");
+        sb.append("uint getBiomeDetDeltaMask(uint b) { return BIOME_DET_DELTA_MASK[min(b, ").append(biomeCount - 1).append("u)]; }\n\n");
+
+        int chorusPlantBlk = chorusSpecs.isEmpty() ? 0 : chorusSpecs.get(0).plantBlockId();
+        int chorusFlowerBlk = chorusSpecs.isEmpty() ? 0 : chorusSpecs.get(0).flowerBlockId();
+        int chorusEndStoneBlk = chorusSpecs.isEmpty() ? 0 : chorusSpecs.get(0).endStoneBlockId();
+        sb.append("const uint BLOCK_CHORUS_PLANT = ").append(chorusPlantBlk).append("u;\n");
+        sb.append("const uint BLOCK_CHORUS_FLOWER = ").append(chorusFlowerBlk).append("u;\n");
+        sb.append("const uint BLOCK_CHORUS_SOIL = ").append(chorusEndStoneBlk).append("u;\n");
+        if (!chorusSpecs.isEmpty()) {
+            int[] plantStates = chorusSpecs.get(0).plantStateIds();
+            sb.append("const uint BLOCK_CHORUS_PLANT_STATES[64] = uint[](");
+            for (int i = 0; i < 64; i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(plantStates[i]).append("u");
+            }
+            sb.append(");\n");
+        }
+        int chorusLen = Math.max(1, chorusSpecs.size());
+        sb.append("const ivec4 DET_CHORUS_SPEC[").append(chorusLen).append("] = ivec4[](");
+        if (chorusSpecs.isEmpty()) {
+            sb.append("ivec4(0)");
+        } else {
+            for (int i = 0; i < chorusSpecs.size(); i++) {
+                if (i > 0) sb.append(", ");
+                ChorusSpec cs = chorusSpecs.get(i);
+                sb.append("ivec4(").append(cs.stepIdx()).append(", ").append(cs.featureIdx())
+                        .append(", ").append(cs.countMin()).append(", ").append(cs.countMax()).append(")");
+            }
+        }
+        sb.append(");\n\n");
 
         // 2. Iceberg spec table: ivec4(stepIdx, featureIdx, rarityChance, iceBlockId)
         int bergLen = Math.max(1, bergSpecs.size());
@@ -1017,18 +1293,18 @@ public final class DeterministicFeatureCompiler {
                         // so dense Dark Forest & Cherry Grove rolls don't fuse into solid wall-to-wall canopies!)
                         barrier();
                         uint tCount = min(s_detTreeCnt, DET_TREE_CAP);
+                        bool myTreeRejected = false;
+                        ivec4 myTreeEntry = ivec4(0);
                         if (uint(localIdx) < tCount) {
-                            ivec4 me = s_detTrees[localIdx];
-                            int myStyle = me.z & 0xFF;
-                            bool myWide = (myStyle == 3 || myStyle == 5 || myStyle == 6 || myStyle == 9);
-                            uint myPrio = hashU32(me.x, me.y, 0x517CC1B7u);
-                            bool rejected = false;
+                            myTreeEntry = s_detTrees[localIdx];
+                            int myStyle = myTreeEntry.z & 0xFF;
+                            uint myPrio = hashU32(myTreeEntry.x, myTreeEntry.y, 0x517CC1B7u);
                             for (uint j = 0u; j < tCount; j++) {
                                 if (j == uint(localIdx)) continue;
                                 ivec4 other = s_detTrees[j];
                                 int oStyle = other.z & 0xFF;
                                 if (oStyle == 11) continue; // Low jungle bushes don't block tall trees
-                                int distCheb = max(abs(me.x - other.x), abs(me.y - other.y));
+                                int distCheb = max(abs(myTreeEntry.x - other.x), abs(myTreeEntry.y - other.y));
                                 bool oWide = (oStyle == 3 || oStyle == 6 || oStyle == 9);
                                 bool myVeryWide = (myStyle == 3 || myStyle == 6 || myStyle == 9);
                                 int minSpace = (myVeryWide || oWide) ? 4 : 3;
@@ -1036,17 +1312,19 @@ public final class DeterministicFeatureCompiler {
                                 if (distCheb <= minSpace) {
                                     uint oPrio = hashU32(other.x, other.y, 0x517CC1B7u);
                                     bool otherWins = (oPrio < myPrio)
-                                            || (oPrio == myPrio && (other.x < me.x || (other.x == me.x && other.y < me.y)))
-                                            || (other.x == me.x && other.y == me.y && j < uint(localIdx));
+                                            || (oPrio == myPrio && (other.x < myTreeEntry.x || (other.x == myTreeEntry.x && other.y < myTreeEntry.y)))
+                                            || (other.x == myTreeEntry.x && other.y == myTreeEntry.y && j < uint(localIdx));
                                     if (otherWins) {
-                                        rejected = true;
+                                        myTreeRejected = true;
                                         break;
                                     }
                                 }
                             }
-                            if (rejected) {
-                                s_detTrees[localIdx].z = me.z & ~0xFF; // style = 0 (skipped in evalDetTree)
-                            }
+                        }
+                        // Barrier between all s_detTrees[] reads and writes prevents cross-warp data races
+                        barrier();
+                        if (myTreeRejected && uint(localIdx) < tCount) {
+                            s_detTrees[localIdx].z = myTreeEntry.z & ~0xFF; // style = 0 (skipped in evalDetTree)
                         }
                     }
                 }
@@ -1251,11 +1529,11 @@ public final class DeterministicFeatureCompiler {
                     }
 
                     bestAbove = min(bestAbove, airHeadroom);
-                    if (bestAbove <= 0) return res;
+                    if (bestAbove <= 0 && bestKeel <= 0) return res;
                     res.hit = true;
-                    res.aboveH = bestAbove;
+                    res.aboveH = max(0, bestAbove);
                     res.keelD = min(waterDepth, max(2, bestKeel));
-                    res.snowCap = min(bestSnow, max(0, bestAbove - 1));
+                    res.snowCap = (bestAbove > 0) ? min(bestSnow, max(0, bestAbove - 1)) : 0;
                     res.iceBlk = bestIceBlk;
                     res.snowBlk = BLOCK_SNOW_BLOCK;
                     return res;
@@ -1295,6 +1573,8 @@ public final class DeterministicFeatureCompiler {
 
                         for (int k = segBegin; k < segEnd; k++) {
                             if (allSegTop[k] <= yMin) break;
+                            // Never overwrite a thick buried underground segment that extends below yMin
+                            if (allSegBot[k] < yMin && (allSegTop[k] - allSegBot[k]) > 1) break;
                             uint curBlk = allSegBlk[k];
                             if ((getBlockDiskClass(curBlk) & uint(targetMask)) != 0u) {
                                 allSegBlk[k] = (grassAlt && (k > segBegin || isUnderwater)) ? altBlk : primaryBlk;
@@ -1308,7 +1588,7 @@ public final class DeterministicFeatureCompiler {
                         int wx, int wz, int wgOriginX, int wgOriginZ, int blockStep,
                         uint spanBiome, uint soilKind, int sTop, int cursorRel
                 ) {
-                    TreeColumn res = TreeColumn(false, 0, 0, 0, 0u, 0u, false, false);
+                    TreeColumn res = TreeColumn(false, 0, 0, 0, 0u, 0u, false, false, 0, 0u);
                     uint sMask = getBiomeDetSpikeMask(spanBiome);
                     if (sMask == 0u || cursorRel - sTop < 2) return res;
                     uint count = min(s_detSpikeCnt, DET_SPIKE_CAP);
@@ -1384,16 +1664,19 @@ public final class DeterministicFeatureCompiler {
                         int wx, int wz, int wgOriginX, int wgOriginZ, int blockStep,
                         uint spanBiome, uint soilKind, int sTop, int cursorRel, int colMaxSlope
                 ) {
-                    TreeColumn res = TreeColumn(false, 0, 0, 0, 0u, 0u, false, false);
+                    TreeColumn res = TreeColumn(false, 0, 0, 0, 0u, 0u, false, false, 0, 0u);
                     uint tMask = getBiomeDetTreeMask(spanBiome);
                     if (tMask == 0u || cursorRel - sTop < 4) return res;
                     uint count = min(s_detTreeCnt, DET_TREE_CAP);
 
                     int bestTrunkTop = 0;
                     uint bestTrunkBlk = 0u;
+                    bool hasRealTrunk = false;
                     int bestLeafBot = WORLD_HEIGHT;
                     int bestLeafTop = 0;
                     uint bestLeafBlk = 0u;
+                    int bestVineBot = WORLD_HEIGHT;
+                    uint bestVineBlk = 0u;
 
                     for (uint i = 0u; i < count; i++) {
                         ivec4 tr = s_detTrees[i];
@@ -1413,7 +1696,8 @@ public final class DeterministicFeatureCompiler {
                         int dz = wz - tz;
                         int adx = abs(dx);
                         int adz = abs(dz);
-                        int maxReach = (style == 9 || style == 3 || style == 5) ? 4 : ((style == 4 || style == 6 || style == 7 || style == 10 || style == 13) ? 3 : 2);
+                        int maxReach = (style == 9 || style == 3 || style == 5 || style == 14) ? 4
+                                : ((style == 4 || style == 6 || style == 7 || style == 8 || style == 10 || style == 13) ? 3 : 2);
                         if (style == 5 && blockStep == 2) maxReach = 2;
                         if (adx > maxReach || adz > maxReach) continue;
 
@@ -1431,14 +1715,12 @@ public final class DeterministicFeatureCompiler {
                         int trunkSlope = int((trunkMeta >> 16u) & 0xFFu);
                         uint trunkBiome = trunkMeta & 0xFFFFu;
                         bool isHugeMushroom = (style == 12 || style == 13);
-                        if (trunkSoil != 1u && !(isHugeMushroom && trunkSoil == 3u)) continue;
+                        bool allowWaterSoil = (maxWater > 0) && (trunkSoil == 1u || trunkSoil == 2u);
+                        if (trunkSoil != 1u && !allowWaterSoil && !(isHugeMushroom && trunkSoil == 3u)) continue;
                         if (((getBiomeDetTreeMask(trunkBiome) >> uint(specIdx)) & 1u) == 0u) continue;
                         int maxSlope = (blockStep == 1) ? 3 : 4;
-                        if (insideWg) {
-                            if (trunkSlope >= maxSlope) continue;
-                        } else {
-                            if (trunkSlope >= maxSlope - 1 || colMaxSlope >= maxSlope || abs(trunkGroundY - sTop) > 2) continue;
-                        }
+                        if (trunkSlope >= maxSlope) continue;
+                        if (!insideWg && (colMaxSlope >= maxSlope || abs(trunkGroundY - sTop) > 2)) continue;
 
                         int cheb = max(adx, adz);
                         int manh = adx + adz;
@@ -1446,6 +1728,8 @@ public final class DeterministicFeatureCompiler {
                         int colTrunkTop = 0;
                         int colLeafBot = WORLD_HEIGHT;
                         int colLeafTop = 0;
+                        int colVineBot = WORLD_HEIGHT;
+                        uint colVineBlk = 0u;
 
                         if (style == 11) {
                             // Jungle bush
@@ -1455,13 +1739,15 @@ public final class DeterministicFeatureCompiler {
                                 colLeafTop = trunkGroundY + (cheb <= 1 ? 2 : 1);
                             }
                         } else if (style == 2) {
-                            // 1x1 Spruce / Pine
+                            // 1x1 Spruce / Pine (keep trunk wood intact at center column!)
                             int h = max(6, treeH);
-                            if (dx == 0 && dz == 0) colTrunkTop = trunkGroundY + h;
-                            if (cheb <= 2 && manh <= 3) {
+                            if (dx == 0 && dz == 0) {
+                                colTrunkTop = trunkGroundY + h;
+                                colLeafBot = trunkGroundY + h;
+                                colLeafTop = trunkGroundY + h + 2;
+                            } else if (cheb <= 2 && manh <= 3) {
                                 int cBot = trunkGroundY + max(2, h / 3);
-                                int cTop = (cheb == 0) ? (trunkGroundY + h + 2)
-                                         : (cheb == 1) ? (trunkGroundY + h + (manh == 1 ? 1 : 0))
+                                int cTop = (cheb == 1) ? (trunkGroundY + h + (manh == 1 ? 1 : 0))
                                          : (trunkGroundY + h - 2);
                                 if (cTop > cBot) { colLeafBot = cBot; colLeafTop = cTop; }
                             }
@@ -1473,27 +1759,46 @@ public final class DeterministicFeatureCompiler {
                             int gdz = (blockStep == 2) ? adz : ((dz <= 0) ? -dz : (dz - 1));
                             int gCheb = max(gdx, gdz);
                             int gManh = gdx + gdz;
-                            if (inTrunk2x2) colTrunkTop = trunkGroundY + h;
-                            if (gCheb <= 3 && gManh <= 4) {
+                            if (inTrunk2x2) {
+                                colTrunkTop = trunkGroundY + h;
+                                colLeafBot = trunkGroundY + h;
+                                colLeafTop = trunkGroundY + h + 2;
+                            } else if (gCheb <= 3 && gManh <= 4) {
                                 int cBot = trunkGroundY + max(4, h - 10);
-                                int cTop = (gCheb == 0) ? (trunkGroundY + h + 2)
-                                         : (gCheb == 1) ? (trunkGroundY + h)
+                                int cTop = (gCheb == 1) ? (trunkGroundY + h)
                                          : (gCheb == 2) ? (trunkGroundY + h - 3)
                                          : (trunkGroundY + h - 6);
                                 if (cTop > cBot) { colLeafBot = cBot; colLeafTop = cTop; }
                             }
                         } else if (style == 9) {
-                            // Giant 2x2 Jungle (symmetric at Detail 1!)
+                            // Giant 2x2 Jungle (symmetric at Detail 1! + hanging LeaveVineDecorator / TrunkVineDecorator!)
                             int h = max(14, treeH);
                             bool inTrunk2x2 = (blockStep == 2) ? (dx == 0 && dz == 0) : (dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1);
                             int gdx = (blockStep == 2) ? adx : ((dx <= 0) ? -dx : (dx - 1));
                             int gdz = (blockStep == 2) ? adz : ((dz <= 0) ? -dz : (dz - 1));
                             int gCheb = max(gdx, gdz);
+                            int gManh = gdx + gdz;
                             int gDist2 = gdx * gdx + gdz * gdz;
-                            if (inTrunk2x2) colTrunkTop = trunkGroundY + h;
-                            if (gDist2 <= 10) {
+                            if (inTrunk2x2) {
+                                colTrunkTop = trunkGroundY + h;
+                                colLeafBot = trunkGroundY + h;
+                                colLeafTop = trunkGroundY + h + 2;
+                            } else if (gDist2 <= 10) {
                                 colLeafBot = trunkGroundY + h - 3;
                                 colLeafTop = trunkGroundY + h + (gCheb <= 1 ? 2 : 1);
+                                if (blockStep == 1 && BLOCK_VINE_N != 0u) {
+                                    uint vh = hashU32(wx, wz, uint(tx) * 2654435761u ^ uint(tz) * 2246822519u);
+                                    if (gManh == 1 && (vh & 3u) == 0u) {
+                                        // Hanging trunk-side vine along the 2x2 jungle trunk
+                                        colVineBot = max(sTop + 1, trunkGroundY + 2 + int((vh >> 4u) % 5u));
+                                        colVineBlk = (dx < 0) ? BLOCK_VINE_E : (dx > 1 ? BLOCK_VINE_W : (dz < 0 ? BLOCK_VINE_S : BLOCK_VINE_N));
+                                    } else if (gCheb >= 2 && (vh & 3u) == 0u) {
+                                        // Hanging canopy rim vine curtain (4..8 blocks)
+                                        int vLen = 4 + int((vh >> 4u) % 5u);
+                                        colVineBot = max(sTop + 1, colLeafBot - vLen);
+                                        colVineBlk = (gdx >= gdz) ? (dx > 0 ? BLOCK_VINE_W : BLOCK_VINE_E) : (dz > 0 ? BLOCK_VINE_N : BLOCK_VINE_S);
+                                    }
+                                }
                             }
                         } else if (style == 5) {
                             // Exact vanilla DarkOakFoliagePlacer (attachment at h-1: wide 8x8 umbrella, 6x6 top, short exposed 2x2 trunk)
@@ -1515,7 +1820,7 @@ public final class DeterministicFeatureCompiler {
                                 int gManh = gdx + gdz;
                                 if (inTrunk2x2) colTrunkTop = trunkGroundY + h - 1;
                                 if (gCheb == 0) {
-                                    colLeafBot = trunkGroundY + h - 2;
+                                    colLeafBot = trunkGroundY + h - 1;
                                     colLeafTop = trunkGroundY + h + (hasTopCap ? 2 : 1);
                                 } else if (gCheb <= 2 && gManh <= 2) {
                                     // Full 6x6 rounded upper dome + lower skirt
@@ -1536,7 +1841,7 @@ public final class DeterministicFeatureCompiler {
                             int h = max(5, treeH);
                             if (dx == 0 && dz == 0) colTrunkTop = trunkGroundY + h;
                             if (dist2 <= 9) {
-                                colLeafBot = trunkGroundY + h - 1;
+                                colLeafBot = (dx == 0 && dz == 0) ? (trunkGroundY + h) : (trunkGroundY + h - 1);
                                 colLeafTop = trunkGroundY + h + (cheb <= 1 ? 1 : 0);
                             }
                         } else if (style == 6) {
@@ -1545,13 +1850,16 @@ public final class DeterministicFeatureCompiler {
                             if (dx == 0 && dz == 0) colTrunkTop = trunkGroundY + h - 1;
                             if (blockStep == 2) {
                                 if (cheb <= 2 && manh <= 3) {
-                                    colLeafBot = trunkGroundY + h - 2;
+                                    colLeafBot = (dx == 0 && dz == 0) ? (trunkGroundY + h - 1) : (trunkGroundY + h - 2);
                                     colLeafTop = trunkGroundY + h + (cheb == 0 ? 2 : 1);
                                 }
                             } else {
                                 uint petalH = hashU32(wx, wz, uint(tx * 73856093 ^ tz * 19349663));
                                 int hang = ((petalH & 3u) == 0u) ? 1 : 0;
-                                if (cheb <= 1) {
+                                if (dx == 0 && dz == 0) {
+                                    colLeafBot = trunkGroundY + h - 1;
+                                    colLeafTop = trunkGroundY + h + 2;
+                                } else if (cheb <= 1) {
                                     colLeafBot = trunkGroundY + h - 2;
                                     colLeafTop = trunkGroundY + h + 2;
                                 } else if (cheb <= 2 && manh <= 3) {
@@ -1606,22 +1914,70 @@ public final class DeterministicFeatureCompiler {
                             int h = max(6, treeH);
                             if (dx == 0 && dz == 0) colTrunkTop = trunkGroundY + h;
                             if (dist2 <= 12) {
-                                colLeafBot = trunkGroundY + h - 2;
+                                colLeafBot = (dx == 0 && dz == 0) ? (trunkGroundY + h) : (trunkGroundY + h - 2);
                                 colLeafTop = trunkGroundY + h + (cheb <= 2 ? 2 : 1);
                             }
                         } else if (style == 10) {
-                            // Fancy Oak (large round crown)
+                            // Fancy Oak (large round crown, keep trunk wood intact at center!)
                             int h = max(7, treeH);
-                            if (dx == 0 && dz == 0) colTrunkTop = trunkGroundY + h - 1;
-                            if (dist2 <= 10) {
+                            if (dx == 0 && dz == 0) {
+                                colTrunkTop = trunkGroundY + h - 1;
+                                colLeafBot = trunkGroundY + h - 1;
+                                colLeafTop = trunkGroundY + h + 2;
+                            } else if (dist2 <= 10) {
                                 colLeafBot = trunkGroundY + max(3, h - 4);
                                 colLeafTop = trunkGroundY + h + (cheb <= 1 ? 2 : (cheb <= 2 ? 1 : 0));
                             }
-                        } else {
-                            // Standard Oak / Birch / Jungle 1x1 / Swamp Oak
+                        } else if (style == 14) {
+                            // Swamp Oak (vanilla radius-3 7x7 canopy + LeaveVineDecorator hanging vines!)
+                            int h = max(5, treeH);
+                            if (dx == 0 && dz == 0) {
+                                colTrunkTop = trunkGroundY + h;
+                                colLeafBot = trunkGroundY + h - 1;
+                                colLeafTop = trunkGroundY + h + 1;
+                            } else if (cheb <= 3 && !(adx == 3 && adz == 3)) {
+                                colLeafBot = trunkGroundY + h - 2;
+                                colLeafTop = (cheb <= 1) ? (trunkGroundY + h + 1)
+                                         : (cheb == 2 ? (trunkGroundY + h + (manh <= 3 ? 1 : 0)) : (trunkGroundY + h));
+                                if (blockStep == 1 && BLOCK_VINE_N != 0u && cheb >= 2) {
+                                    uint vh = hashU32(wx, wz, uint(tx * 1664525 ^ tz * 1013904223));
+                                    if ((vh & 3u) == 0u) {
+                                        int vLen = 3 + int((vh >> 4u) % 3u);
+                                        int floorLim = max(sTop + 1, (ENABLE_FLUID && !FLUID_IS_LAVA) ? SEA_LEVEL_REL : 0);
+                                        colVineBot = max(floorLim, colLeafBot - vLen);
+                                        colVineBlk = (adx >= adz) ? (dx > 0 ? BLOCK_VINE_W : BLOCK_VINE_E) : (dz > 0 ? BLOCK_VINE_N : BLOCK_VINE_S);
+                                    }
+                                }
+                            }
+                        } else if (style == 8) {
+                            // 1x1 Jungle Tree (tall straight trunk + 5x5 canopy + hanging vines!)
                             int h = max(4, treeH);
-                            if (dx == 0 && dz == 0) colTrunkTop = trunkGroundY + h;
-                            if (cheb <= 2) {
+                            if (dx == 0 && dz == 0) {
+                                colTrunkTop = trunkGroundY + h;
+                                colLeafBot = trunkGroundY + h - 1;
+                                colLeafTop = trunkGroundY + h + 1;
+                            } else if (cheb <= 2) {
+                                bool corner = (adx == 2 && adz == 2);
+                                int cBot = trunkGroundY + h - 2;
+                                int cTop = (cheb <= 1) ? (trunkGroundY + h + 1) : (trunkGroundY + h - (corner ? 1 : 0));
+                                if (cTop > cBot) { colLeafBot = cBot; colLeafTop = cTop; }
+                                if (blockStep == 1 && BLOCK_VINE_N != 0u && cheb == 2 && !corner) {
+                                    uint vh = hashU32(wx, wz, uint(tx) * 2246822519u ^ uint(tz) * 3266489917u);
+                                    if ((vh & 3u) == 0u) {
+                                        int vLen = 3 + int((vh >> 4u) % 4u);
+                                        colVineBot = max(sTop + 1, cBot - vLen);
+                                        colVineBlk = (adx >= adz) ? (dx > 0 ? BLOCK_VINE_W : BLOCK_VINE_E) : (dz > 0 ? BLOCK_VINE_N : BLOCK_VINE_S);
+                                    }
+                                }
+                            }
+                        } else {
+                            // Standard Oak / Birch / Poplar
+                            int h = max(4, treeH);
+                            if (dx == 0 && dz == 0) {
+                                colTrunkTop = trunkGroundY + h;
+                                colLeafBot = trunkGroundY + h - 1;
+                                colLeafTop = trunkGroundY + h + 1;
+                            } else if (cheb <= 2) {
                                 bool corner = (adx == 2 && adz == 2);
                                 int cBot = trunkGroundY + h - 2;
                                 int cTop = (cheb <= 1) ? (trunkGroundY + h + 1) : (trunkGroundY + h - (corner ? 1 : 0));
@@ -1632,16 +1988,58 @@ public final class DeterministicFeatureCompiler {
                         if (colTrunkTop > sTop && colTrunkTop > bestTrunkTop) {
                             bestTrunkTop = min(cursorRel, colTrunkTop);
                             bestTrunkBlk = trunkBlk;
+                            if (style != 11) {
+                                hasRealTrunk = true;
+                            }
                         }
                         if (colLeafTop > sTop && colLeafTop > colLeafBot) {
                             int clampedTop = min(cursorRel, colLeafTop);
                             int clampedBot = max(sTop, colLeafBot);
-                            if (clampedTop > clampedBot && clampedTop > bestLeafTop) {
-                                bestLeafTop = clampedTop;
-                                bestLeafBot = min(bestLeafBot, clampedBot);
-                                bestLeafBlk = leafBlk;
+                            if (clampedTop > clampedBot) {
+                                if (bestLeafTop <= bestLeafBot) {
+                                    bestLeafTop = clampedTop;
+                                    bestLeafBot = clampedBot;
+                                    bestLeafBlk = leafBlk;
+                                    if (colVineBlk != 0u && colVineBot < clampedBot) {
+                                        bestVineBot = colVineBot;
+                                        bestVineBlk = colVineBlk;
+                                    }
+                                } else if (clampedBot <= bestLeafTop && clampedTop >= bestLeafBot) {
+                                    // Overlapping/touching canopies: merge cleanly without bridging air!
+                                    bestLeafBot = min(bestLeafBot, clampedBot);
+                                    if (clampedTop >= bestLeafTop) {
+                                        bestLeafTop = clampedTop;
+                                        bestLeafBlk = leafBlk;
+                                    }
+                                    if (colVineBlk != 0u && colVineBot < bestLeafBot) {
+                                        bestVineBot = min(bestVineBot, colVineBot);
+                                        bestVineBlk = colVineBlk;
+                                    }
+                                } else if (clampedTop > bestLeafTop) {
+                                    // Vertically separated higher canopy (e.g. mega jungle tree above ground bush):
+                                    // keep higher canopy and NEVER bridge the empty air gap into a leaf pillar!
+                                    bestLeafTop = clampedTop;
+                                    bestLeafBot = clampedBot;
+                                    bestLeafBlk = leafBlk;
+                                    bestVineBot = (colVineBlk != 0u && colVineBot < clampedBot) ? colVineBot : WORLD_HEIGHT;
+                                    bestVineBlk = (colVineBlk != 0u && colVineBot < clampedBot) ? colVineBlk : 0u;
+                                }
                             }
                         }
+                    }
+
+                    // Protect real wood trunks from ever being overwritten down to the ground by overlapping leaves!
+                    if (hasRealTrunk && bestTrunkTop > sTop && bestLeafTop > bestLeafBot) {
+                        int minLeafForTrunk = (bestTrunkTop - sTop <= 2) ? bestTrunkTop : max(sTop + 2, bestTrunkTop - 1);
+                        if (bestLeafBot < minLeafForTrunk) {
+                            bestLeafBot = minLeafForTrunk;
+                        }
+                        if (bestLeafTop <= bestLeafBot) {
+                            bestLeafBot = WORLD_HEIGHT;
+                            bestLeafTop = 0;
+                        }
+                        bestVineBlk = 0u;
+                        bestVineBot = WORLD_HEIGHT;
                     }
 
                     if (bestTrunkTop > sTop || (bestLeafTop > bestLeafBot && bestLeafTop > sTop)) {
@@ -1653,10 +2051,709 @@ public final class DeterministicFeatureCompiler {
                         res.leafBlk = bestLeafBlk;
                         res.shadesGround = (bestLeafTop > bestLeafBot);
                         res.canHoldSnow = true;
+                        res.vineBotRel = (bestVineBlk != 0u && bestVineBot < bestLeafBot) ? max(sTop, bestVineBot) : 0;
+                        res.vineBlk = (bestVineBlk != 0u && bestVineBot < bestLeafBot) ? bestVineBlk : 0u;
                     }
                     return res;
                 }
                 """);
+
+        if (!chorusSpecs.isEmpty()) {
+            sb.append("""
+
+                    // --- Deterministic Vanilla Chorus Fruit (ChorusPlantFeature + ChorusFlowerBlock.growTreeRecursive) ---
+                    const int CHORUS_DX[4] = int[](0, 1, 0, -1); // NORTH, EAST, SOUTH, WEST
+                    const int CHORUS_DZ[4] = int[](-1, 0, 1, 0);
+
+                    shared uint s_wgChorusMask;
+                    shared uint s_chorusGrid[169];       // Exact 15x15x24 (5400-bit) single-plant occupancy grid
+                    shared uint s_chorusPlantMask[100];  // 10x10 padded (-1..8) 32-bit vertical bitmask for CHORUS_PLANT
+                    shared uint s_chorusFlowerMask[100]; // 10x10 padded (-1..8) 32-bit vertical bitmask for CHORUS_FLOWER
+                    shared int s_chorusColBaseY[100];    // 10x10 padded (-1..8) base relative Y for bit 0
+                    shared uvec4 s_chorusRng;            // Workgroup-uniform RNG state broadcast after plant growth
+                    shared uint s_chorusChunkBiome;      // Cached End chunk biome for current (cx, cz)
+
+                    bool chorusHasAt(int gx, int gz, int relY) {
+                        int cIdx = (gz + 1) * 10 + (gx + 1);
+                        int bY = s_chorusColBaseY[cIdx];
+                        if (bY < 0) {
+                            return false;
+                        }
+                        int bit = relY - bY;
+                        if (bit < 0 || bit >= 32) {
+                            return false;
+                        }
+                        uint m = 1u << uint(bit);
+                        return ((s_chorusPlantMask[cIdx] | s_chorusFlowerMask[cIdx]) & m) != 0u;
+                    }
+
+                    struct ChorusFrame {
+                        int lx;
+                        int ly;
+                        int lz;
+                        int height;
+                        int depth;
+                        int j;
+                        int branchCnt;
+                        bool branched;
+                    };
+
+                    int chorusBitIdx(int lx, int ly, int lz) {
+                        return (ly * 15 + (lz + 7)) * 15 + (lx + 7);
+                    }
+
+                    bool chorusGridIsEmpty(int lx, int ly, int lz) {
+                        if (lx < -7 || lx > 7 || lz < -7 || lz > 7 || ly < 0 || ly >= 24) {
+                            return true;
+                        }
+                        int b = chorusBitIdx(lx, ly, lz);
+                        return ((s_chorusGrid[b >> 5] >> uint(b & 31)) & 1u) == 0u;
+                    }
+
+                    void chorusGridSet(int lx, int ly, int lz) {
+                        if (lx < -7 || lx > 7 || lz < -7 || lz > 7 || ly < 0 || ly >= 24) {
+                            return;
+                        }
+                        int b = chorusBitIdx(lx, ly, lz);
+                        s_chorusGrid[b >> 5] |= (1u << uint(b & 31));
+                    }
+
+                    bool chorusAllNeighborsEmpty(int lx, int ly, int lz, int excludeDir) {
+                        for (int d = 0; d < 4; d++) {
+                            if (d == excludeDir) continue;
+                            if (!chorusGridIsEmpty(lx + CHORUS_DX[d], ly, lz + CHORUS_DZ[d])) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+
+                    void chorusStampVoxel(
+                        int vx, int vRelY, int vz, bool isFlower,
+                        int wgOriginX, int wgOriginZ
+                    ) {
+                        if (vRelY < 0 || vRelY >= WORLD_HEIGHT) {
+                            return;
+                        }
+                        int gx = vx - wgOriginX;
+                        int gz = vz - wgOriginZ;
+                        if (gx < -1 || gx > 8 || gz < -1 || gz > 8) {
+                            return;
+                        }
+                        int cIdx = (gz + 1) * 10 + (gx + 1);
+                        int baseY = s_chorusColBaseY[cIdx];
+                        if (baseY < 0) {
+                            baseY = max(0, vRelY - 6);
+                            s_chorusColBaseY[cIdx] = baseY;
+                        } else if (vRelY < baseY) {
+                            // Dynamically shift window downward if a lower branch/plant stamps after a higher one
+                            int shift = baseY - vRelY;
+                            if (shift >= 32) {
+                                return;
+                            }
+                            s_chorusPlantMask[cIdx] <<= uint(shift);
+                            s_chorusFlowerMask[cIdx] <<= uint(shift);
+                            baseY = vRelY;
+                            s_chorusColBaseY[cIdx] = baseY;
+                        }
+                        int bit = vRelY - baseY;
+                        if (bit < 0 || bit >= 32) {
+                            return;
+                        }
+                        uint m = 1u << uint(bit);
+                        if (isFlower) {
+                            s_chorusPlantMask[cIdx] &= ~m;
+                            s_chorusFlowerMask[cIdx] |= m;
+                        } else {
+                            if ((s_chorusFlowerMask[cIdx] & m) == 0u) {
+                                s_chorusPlantMask[cIdx] |= m;
+                            }
+                        }
+                    }
+
+                    int evalChorusSurfaceY(
+                        int rx, int rz,
+                        int tileOriginX, int tileOriginZ,
+                        int wgOriginX, int wgOriginZ, int blockStep,
+                        out uint outBiome
+                    ) {
+                        if (blockStep == 1 && rx >= wgOriginX && rx < wgOriginX + 8 && rz >= wgOriginZ && rz < wgOriginZ + 8) {
+                            int gx = rx - wgOriginX;
+                            int gz = rz - wgOriginZ;
+                            outBiome = s_topMeta[gx][gz] & 0xFFFFu;
+                            return s_topY[gx][gz];
+                        }
+                        int c0x = floorDiv(rx, CELL_X) * CELL_X;
+                        int c0z = floorDiv(rz, CELL_Z) * CELL_Z;
+                        int c1x = c0x + CELL_X;
+                        int c1z = c0z + CELL_Z;
+                        float flx0 = float(c0x - tileOriginX);
+                        float flz0 = float(c0z - tileOriginZ);
+                        float flx1 = float(c1x - tileOriginX);
+                        float flz1 = float(c1z - tileOriginZ);
+                        Column2D c00 = evalColumn2D(flx0, flz0, c0x, c0z);
+                        outBiome = classifyBiome(rx, MIN_Y + 60, rz, c00.temperature, c00.vegetation, c00.continents, c00.erosion, 0.0, c00.ridges);
+                        if (getBiomeDetChorusMask(outBiome) == 0u) {
+                            return 0;
+                        }
+                        Column2D c10 = evalColumn2D(flx1, flz0, c1x, c0z);
+                        Column2D c01 = evalColumn2D(flx0, flz1, c0x, c1z);
+                        Column2D c11 = evalColumn2D(flx1, flz1, c1x, c1z);
+                        float fx = float(rx - c0x) * (1.0 / float(CELL_X));
+                        float fz = float(rz - c0z) * (1.0 / float(CELL_Z));
+                        int cyHi = min(CELL_SLICES_Y - 1, 22);
+                        int cyLo = 4;
+                        int wyHi = MIN_Y + cyHi * CELL_Y;
+                        float fwyHi = float(wyHi);
+                        float coreHi = mix(
+                                mix(evalCellCore3D(flx0, fwyHi, flz0, c0x, wyHi, c0z, c00),
+                                    evalCellCore3D(flx1, fwyHi, flz0, c1x, wyHi, c0z, c10), fx),
+                                mix(evalCellCore3D(flx0, fwyHi, flz1, c0x, wyHi, c1z, c01),
+                                    evalCellCore3D(flx1, fwyHi, flz1, c1x, wyHi, c1z, c11), fx), fz);
+                        for (int cy = cyHi - 1; cy >= cyLo; cy--) {
+                            int yBot = cy * CELL_Y;
+                            int wyBot = MIN_Y + yBot;
+                            float fwyBot = float(wyBot);
+                            float coreLo = mix(
+                                    mix(evalCellCore3D(flx0, fwyBot, flz0, c0x, wyBot, c0z, c00),
+                                        evalCellCore3D(flx1, fwyBot, flz0, c1x, wyBot, c0z, c10), fx),
+                                    mix(evalCellCore3D(flx0, fwyBot, flz1, c0x, wyBot, c1z, c01),
+                                        evalCellCore3D(flx1, fwyBot, flz1, c1x, wyBot, c1z, c11), fx), fz);
+                            if (coreLo > 0.0 || coreHi > 0.0) {
+                                for (int subY = CELL_Y - 1; subY >= 0; subY--) {
+                                    float fy = float(subY) * (1.0 / float(CELL_Y));
+                                    if (mix(coreLo, coreHi, fy) > 0.0) {
+                                        return yBot + subY + 1;
+                                    }
+                                }
+                            }
+                            coreHi = coreLo;
+                        }
+                        return 0;
+                    }
+
+                    void growChorusPlantExact(
+                        int rootX, int rootRelY, int rootZ,
+                        inout XoroRng r,
+                        int wgOriginX, int wgOriginZ
+                    ) {
+                        for (int i = 0; i < 169; i++) {
+                            s_chorusGrid[i] = 0u;
+                        }
+                        chorusGridSet(0, 0, 0);
+                        chorusStampVoxel(rootX, rootRelY, rootZ, false, wgOriginX, wgOriginZ);
+
+                        ChorusFrame stack[5];
+                        int sp = 0;
+
+                        // Enter root frame (depth = 0)
+                        int curX = 0;
+                        int curY = 0;
+                        int curZ = 0;
+                        int curDepth = 0;
+                        bool entering = true;
+
+                        for (int guard = 0; guard < 512; guard++) {
+                            if (entering) {
+                                entering = false;
+                                int h = wgrNextIntBound(r, 4) + 1 + ((curDepth == 0) ? 1 : 0);
+                                bool blocked = false;
+                                for (int i = 0; i < h; i++) {
+                                    int py = curY + i + 1;
+                                    if (py >= 24 || !chorusAllNeighborsEmpty(curX, py, curZ, -1)) {
+                                        blocked = true;
+                                        break;
+                                    }
+                                    chorusGridSet(curX, py, curZ);
+                                    chorusStampVoxel(rootX + curX, rootRelY + py, rootZ + curZ, false, wgOriginX, wgOriginZ);
+                                }
+                                if (!blocked) {
+                                    if (curDepth < 4) {
+                                        int bCnt = wgrNextIntBound(r, 4) + ((curDepth == 0) ? 1 : 0);
+                                        if (sp < 5) {
+                                            stack[sp] = ChorusFrame(curX, curY, curZ, h, curDepth, 0, bCnt, false);
+                                            sp++;
+                                        }
+                                    } else {
+                                        chorusStampVoxel(rootX + curX, rootRelY + curY + h, rootZ + curZ, true, wgOriginX, wgOriginZ);
+                                    }
+                                }
+                            } else {
+                                if (sp <= 0) {
+                                    break;
+                                }
+                                int topIdx = sp - 1;
+                                if (stack[topIdx].j < stack[topIdx].branchCnt) {
+                                    int dir = wgrNextIntBound(r, 4);
+                                    stack[topIdx].j++;
+                                    int nx = stack[topIdx].lx + CHORUS_DX[dir];
+                                    int ny = stack[topIdx].ly + stack[topIdx].height;
+                                    int nz = stack[topIdx].lz + CHORUS_DZ[dir];
+                                    int oppDir = (dir + 2) & 3;
+                                    if (abs(nx) < 8 && abs(nz) < 8 && ny >= 1 && ny < 24
+                                            && chorusGridIsEmpty(nx, ny, nz)
+                                            && chorusGridIsEmpty(nx, ny - 1, nz)
+                                            && chorusAllNeighborsEmpty(nx, ny, nz, oppDir)) {
+                                        stack[topIdx].branched = true;
+                                        chorusGridSet(nx, ny, nz);
+                                        chorusStampVoxel(rootX + nx, rootRelY + ny, rootZ + nz, false, wgOriginX, wgOriginZ);
+                                        curX = nx;
+                                        curY = ny;
+                                        curZ = nz;
+                                        curDepth = stack[topIdx].depth + 1;
+                                        entering = true;
+                                    }
+                                } else {
+                                    if (!stack[topIdx].branched) {
+                                        chorusStampVoxel(
+                                                rootX + stack[topIdx].lx,
+                                                rootRelY + stack[topIdx].ly + stack[topIdx].height,
+                                                rootZ + stack[topIdx].lz,
+                                                true, wgOriginX, wgOriginZ);
+                                    }
+                                    sp--;
+                                }
+                            }
+                        }
+                    }
+
+                    void populateDeterministicChorus(
+                        int wgOriginX, int wgOriginZ, int tileOriginX, int tileOriginZ,
+                        int blockStep, int localIdx, bool allowTrees,
+                        int tilePieceStart, int tilePieceCount, bool allowEndCities
+                    ) {
+                        // Detail 0 only: DH 3.5.0 only draws block models at Detail 0; emitting chorus at Detail 1+
+                        // renders colliding non-full chorus blocks as giant 2x2/4x4 solid cubes.
+                        if (!allowTrees || blockStep != 1 || s_wgChorusMask == 0u) {
+                            return;
+                        }
+                        // Pad by 9 blocks so the 1-voxel halo (-1..8) around the 8x8 workgroup receives
+                        // all neighboring chorus voxels for seamless 6-way connection states across workgroups.
+                        int chorusPad = 9;
+                        int wgMaxX = wgOriginX + 7;
+                        int wgMaxZ = wgOriginZ + 7;
+                        int minCx = floorDiv(wgOriginX - chorusPad, 16);
+                        int maxCx = floorDiv(wgMaxX + chorusPad, 16);
+                        int minCz = floorDiv(wgOriginZ - chorusPad, 16);
+                        int maxCz = floorDiv(wgMaxZ + chorusPad, 16);
+
+                        for (int cz = minCz; cz <= maxCz; cz++) {
+                            for (int cx = minCx; cx <= maxCx; cx++) {
+                                // In vanilla The End, biomes are chunk-uniform 2D; reject non-highlands chunks once!
+                                if (IS_END_BIOME_MODE) {
+                                    if (localIdx == 0) {
+                                        s_chorusChunkBiome = classifyBiome(
+                                                cx * 16 + 8, MIN_Y + 60, cz * 16 + 8,
+                                                0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                                    }
+                                    barrier();
+                                    if (getBiomeDetChorusMask(s_chorusChunkBiome) == 0u) {
+                                        continue;
+                                    }
+                                }
+                                U64 decSeed = fastDecorationSeed(cx * 16, cz * 16);
+                                for (int si = 0; si < DET_CHORUS_SPEC_COUNT; si++) {
+                                    if (((s_wgChorusMask >> uint(si)) & 1u) == 0u) continue;
+                                    if (IS_END_BIOME_MODE && ((getBiomeDetChorusMask(s_chorusChunkBiome) >> uint(si)) & 1u) == 0u) {
+                                        continue;
+                                    }
+                                    ivec4 sp = DET_CHORUS_SPEC[si];
+                                    XoroRng r = wgrSetFeatureSeed(decSeed, sp.y, sp.x);
+                                    int cnt = wgrNextIntBetweenInclusive(r, sp.z, sp.w);
+                                    for (int k = 0; k < cnt; k++) {
+                                        int rx = cx * 16 + wgrNextIntBound(r, 16);
+                                        int rz = cz * 16 + wgrNextIntBound(r, 16);
+                                        // Last root in chunk needs no RNG continuation: skip if out of max plant reach (7+1)
+                                        if (k == cnt - 1 && (rx < wgOriginX - 8 || rx > wgOriginX + 15
+                                                || rz < wgOriginZ - 8 || rz > wgOriginZ + 15)) {
+                                            break;
+                                        }
+                                        uint rootBiome = 0u;
+                                        int ry = 0;
+                                        if (rx >= wgOriginX && rx < wgOriginX + 8 && rz >= wgOriginZ && rz < wgOriginZ + 8) {
+                                            int gx = rx - wgOriginX;
+                                            int gz = rz - wgOriginZ;
+                                            rootBiome = s_topMeta[gx][gz] & 0xFFFFu;
+                                            ry = s_topY[gx][gz];
+                                        } else if (USE_CELL_GRID) {
+                                            // Parallel 64-lane halo surface probe reusing dead s_cornerCol2D[0..3] & s_cellCore[0..75]
+                                            barrier();
+                                            int c0x = floorDiv(rx, CELL_X) * CELL_X;
+                                            int c0z = floorDiv(rz, CELL_Z) * CELL_Z;
+                                            int c1x = c0x + CELL_X;
+                                            int c1z = c0z + CELL_Z;
+                                            if (localIdx < 4) {
+                                                int sx = ((localIdx & 1) != 0) ? c1x : c0x;
+                                                int sz = ((localIdx & 2) != 0) ? c1z : c0z;
+                                                s_cornerCol2D[localIdx] = evalColumn2D(
+                                                        float(sx - tileOriginX), float(sz - tileOriginZ), sx, sz);
+                                            }
+                                            barrier();
+                                            if (IS_END_BIOME_MODE) {
+                                                rootBiome = s_chorusChunkBiome;
+                                            } else {
+                                                Column2D c00 = s_cornerCol2D[0];
+                                                rootBiome = classifyBiome(rx, MIN_Y + 60, rz,
+                                                        c00.temperature, c00.vegetation, c00.continents, c00.erosion, 0.0, c00.ridges);
+                                            }
+                                            if (((getBiomeDetChorusMask(rootBiome) >> uint(si)) & 1u) != 0u) {
+                                                int cyLo = 4;
+                                                int cyHi = min(CELL_SLICES_Y - 1, 22);
+                                                int totalPts = (cyHi - cyLo + 1) * 4;
+                                                for (int pi = localIdx; pi < totalPts; pi += 64) {
+                                                    int corner = pi & 3;
+                                                    int cy = cyLo + (pi >> 2);
+                                                    int sx = ((corner & 1) != 0) ? c1x : c0x;
+                                                    int sz = ((corner & 2) != 0) ? c1z : c0z;
+                                                    int swy = MIN_Y + cy * CELL_Y;
+                                                    s_cellCore[pi] = evalCellCore3D(
+                                                            float(sx - tileOriginX), float(swy), float(sz - tileOriginZ),
+                                                            sx, swy, sz, s_cornerCol2D[corner]);
+                                                }
+                                                barrier();
+                                                float fx = float(rx - c0x) * (1.0 / float(CELL_X));
+                                                float fz = float(rz - c0z) * (1.0 / float(CELL_Z));
+                                                int hiBase = (cyHi - cyLo) * 4;
+                                                float coreHi = mix(
+                                                        mix(s_cellCore[hiBase], s_cellCore[hiBase + 1], fx),
+                                                        mix(s_cellCore[hiBase + 2], s_cellCore[hiBase + 3], fx), fz);
+                                                for (int cy = cyHi - 1; cy >= cyLo; cy--) {
+                                                    int loBase = (cy - cyLo) * 4;
+                                                    float coreLo = mix(
+                                                            mix(s_cellCore[loBase], s_cellCore[loBase + 1], fx),
+                                                            mix(s_cellCore[loBase + 2], s_cellCore[loBase + 3], fx), fz);
+                                                    if (coreLo > 0.0 || coreHi > 0.0) {
+                                                        int yBot = cy * CELL_Y;
+                                                        for (int subY = CELL_Y - 1; subY >= 0; subY--) {
+                                                            float fy = float(subY) * (1.0 / float(CELL_Y));
+                                                            if (mix(coreLo, coreHi, fy) > 0.0) {
+                                                                ry = yBot + subY + 1;
+                                                                break;
+                                                            }
+                                                        }
+                                                        if (ry > 0) break;
+                                                    }
+                                                    coreHi = coreLo;
+                                                }
+                                            }
+                                        } else {
+                                            if (localIdx == 0) {
+                                                uint rb = 0u;
+                                                int sy = evalChorusSurfaceY(rx, rz, tileOriginX, tileOriginZ, wgOriginX, wgOriginZ, 1, rb);
+                                                s_chorusChunkBiome = rb;
+                                                s_chorusRng.x = uint(sy);
+                                            }
+                                            barrier();
+                                            rootBiome = s_chorusChunkBiome;
+                                            ry = int(s_chorusRng.x);
+                                        }
+                                        if (ry <= 0 || ((getBiomeDetChorusMask(rootBiome) >> uint(si)) & 1u) == 0u) {
+                                            continue;
+                                        }
+                                        if (HAS_END_CITIES && allowEndCities && ecIsOccupiedAtWorld(rx, MIN_Y + ry, rz, tilePieceStart, tilePieceCount)) {
+                                            continue;
+                                        }
+                                        if (localIdx == 0) {
+                                            growChorusPlantExact(rx, ry, rz, r, wgOriginX, wgOriginZ);
+                                            s_chorusRng = uvec4(r.lo.x, r.lo.y, r.hi.x, r.hi.y);
+                                        }
+                                        barrier();
+                                        r = XoroRng(U64(s_chorusRng.x, s_chorusRng.y), U64(s_chorusRng.z, s_chorusRng.w));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    """);
+        }
+
+        if (!lakeSpecs.isEmpty()) {
+            int lakeLen = lakeSpecs.size();
+            sb.append("\n// --- Deterministic Vanilla Surface Lakes (LakeFeature: lake_lava_surface & datapack surface lakes) ---\n");
+            sb.append("const ivec4 DET_LAKE_A[").append(lakeLen).append("] = ivec4[](");
+            for (int i = 0; i < lakeLen; i++) {
+                if (i > 0) sb.append(", ");
+                LakeSpec ls = lakeSpecs.get(i);
+                sb.append("ivec4(").append(ls.stepIdx()).append(", ").append(ls.featureIdx())
+                        .append(", ").append(ls.rarityChance()).append(", ").append(ls.isLava() ? 1 : 0).append(")");
+            }
+            sb.append(");\n");
+            sb.append("const ivec4 DET_LAKE_B[").append(lakeLen).append("] = ivec4[](");
+            for (int i = 0; i < lakeLen; i++) {
+                if (i > 0) sb.append(", ");
+                LakeSpec ls = lakeSpecs.get(i);
+                sb.append("ivec4(").append(ls.fluidBlockId()).append(", ").append(ls.barrierBlockId()).append(", 0, 0)");
+            }
+            sb.append(");\n");
+            sb.append("""
+                    const uint DET_LAKE_CAP = 2u;
+                    shared uint s_detLakeCnt;
+                    shared ivec4 s_detLakeMeta[2];  // (ox, oz, specIdx, nEll)
+                    shared int s_detLakeOriginY[2]; // resolved surface relY at (ox, oz)
+                    shared uint s_detLakeValid[2];  // 1u if biome, elevation & solid-rim checks pass
+                    shared uint s_detLakeRimFail[2];// 1u if any lower-basin rim voxel is air/breached (hillside rejection!)
+                    shared vec4 s_detLakeEll0[14];  // (px, py, pz, invRxHalf2)
+                    shared vec2 s_detLakeEll1[14];  // (invRyHalf2, invRzHalf2)
+                    shared Column2D s_detLakeCol2D[2];
+                    shared float s_detLakeCore[DET_LAKE_SLICES_Y];
+
+                    void populateDeterministicLakesPre(
+                            int wgOriginX, int wgOriginZ, int blockStep, int localIdx, bool allowLakes
+                    ) {
+                        if (localIdx == 0) {
+                            s_detLakeCnt = 0u;
+                            s_detLakeRimFail[0] = 0u;
+                            s_detLakeRimFail[1] = 0u;
+                        }
+                        barrier();
+                        if (!allowLakes || blockStep > 4) {
+                            return;
+                        }
+                        int wgMaxX = wgOriginX + 7 * blockStep;
+                        int wgMaxZ = wgOriginZ + 7 * blockStep;
+                        // LakeFeature offsets (-8, -4, -8) and spans 16x8x16 => [ox - 8, ox + 7]
+                        int minCx = floorDiv(wgOriginX - 8, 16);
+                        int maxCx = floorDiv(wgMaxX + 8, 16);
+                        int minCz = floorDiv(wgOriginZ - 8, 16);
+                        int maxCz = floorDiv(wgMaxZ + 8, 16);
+                        int spanX = maxCx - minCx + 1;
+                        int totalChunks = spanX * (maxCz - minCz + 1);
+
+                        for (int ci = localIdx; ci < totalChunks; ci += 64) {
+                            int cx = minCx + (ci % spanX);
+                            int cz = minCz + (ci / spanX);
+                            U64 decSeed = fastDecorationSeed(cx * 16, cz * 16);
+
+                            for (int si = 0; si < DET_LAKE_SPEC_COUNT; si++) {
+                                ivec4 la = DET_LAKE_A[si];
+                                XoroRng r = wgrSetFeatureSeed(decSeed, la.y, la.x);
+                                // Exact RarityFilter.shouldPlace (e.g. 1/200 -> 99.5% exit immediately!)
+                                if (la.z > 1 && wgrNextFloat(r) >= (1.0 / float(la.z))) {
+                                    continue;
+                                }
+                                int ox = cx * 16 + wgrNextIntBound(r, 16);
+                                int oz = cz * 16 + wgrNextIntBound(r, 16);
+                                if (ox + 7 < wgOriginX || ox - 8 > wgMaxX || oz + 7 < wgOriginZ || oz - 8 > wgMaxZ) {
+                                    continue;
+                                }
+                                // Exact vanilla LakeFeature.place ellipsoid generation (4..7 ellipsoids)
+                                int nEll = wgrNextIntBound(r, 4) + 4;
+                                uint slot = atomicAdd(s_detLakeCnt, 1u);
+                                if (slot < DET_LAKE_CAP) {
+                                    s_detLakeMeta[slot] = ivec4(ox, oz, si, nEll);
+                                    s_detLakeOriginY[slot] = 0;
+                                    s_detLakeValid[slot] = 0u;
+                                    int baseE = int(slot) * 7;
+                                    for (int e = 0; e < nEll; e++) {
+                                        float rx = wgrNextDoubleAsFloat(r) * 6.0 + 3.0;
+                                        float ry = wgrNextDoubleAsFloat(r) * 4.0 + 2.0;
+                                        float rz = wgrNextDoubleAsFloat(r) * 6.0 + 3.0;
+                                        float px = wgrNextDoubleAsFloat(r) * (16.0 - rx - 2.0) + 1.0 + rx * 0.5;
+                                        float py = wgrNextDoubleAsFloat(r) * (8.0 - ry - 4.0) + 2.0 + ry * 0.5;
+                                        float pz = wgrNextDoubleAsFloat(r) * (16.0 - rz - 2.0) + 1.0 + rz * 0.5;
+                                        float hx = rx * 0.5;
+                                        float hy = ry * 0.5;
+                                        float hz = rz * 0.5;
+                                        s_detLakeEll0[baseE + e] = vec4(px, py, pz, 1.0 / max(1e-4, hx * hx));
+                                        s_detLakeEll1[baseE + e] = vec2(1.0 / max(1e-4, hy * hy), 1.0 / max(1e-4, hz * hz));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    bool detLakePointInside(int baseE, int nEll, int lx, int ly, int lz) {
+                        if (lx < 1 || lx > 14 || lz < 1 || lz > 14 || ly < 1 || ly > 6) {
+                            return false;
+                        }
+                        float flx = float(lx);
+                        float fly = float(ly);
+                        float flz = float(lz);
+                        for (int e = 0; e < nEll; e++) {
+                            vec4 e0 = s_detLakeEll0[baseE + e];
+                            vec2 e1 = s_detLakeEll1[baseE + e];
+                            float dx = flx - e0.x;
+                            float dy = fly - e0.y;
+                            float dz = flz - e0.z;
+                            if (dx * dx * e0.w + dy * dy * e1.x + dz * dz * e1.y < 1.0) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+
+                    // Finds the exact outermost lower-basin rim border cell along one of 8 compass directions
+                    // so GPU matches vanilla LakeFeature.place()'s solid-rim check (rejects hillside false positives!).
+                    ivec2 detLakeRimSamplePos(int ox, int oz, int baseE, int nEll, int dirIdx) {
+                        const int DX[8] = int[](0, 1, 1, 1, 0, -1, -1, -1);
+                        const int DZ[8] = int[](-1, -1, 0, 1, 1, 1, 0, -1);
+                        int stepX = DX[dirIdx & 7];
+                        int stepZ = DZ[dirIdx & 7];
+                        int bestX = 8 + stepX * 4;
+                        int bestZ = 8 + stepZ * 4;
+                        for (int r = 7; r >= 1; r--) {
+                            int lx = clamp(8 + stepX * r, 0, 15);
+                            int lz = clamp(8 + stepZ * r, 0, 15);
+                            bool in3 = detLakePointInside(baseE, nEll, lx, 3, lz);
+                            bool in2 = detLakePointInside(baseE, nEll, lx, 2, lz);
+                            if (in3 || in2) {
+                                bestX = clamp(lx + stepX, 0, 15);
+                                bestZ = clamp(lz + stepZ, 0, 15);
+                                break;
+                            }
+                        }
+                        return ivec2(ox - 8 + bestX, oz - 8 + bestZ);
+                    }
+
+                    bool evalDetLakeColumn(
+                            int wx, int wz, int terrainTop,
+                            out uint outInsideMask,
+                            out uint outBorderMask,
+                            out int outBaseRelY,
+                            out uint outFluidBlk,
+                            out uint outBarrierBlk,
+                            out bool outIsLava
+                    ) {
+                        outInsideMask = 0u;
+                        outBorderMask = 0u;
+                        outBaseRelY = 0;
+                        outFluidBlk = 0u;
+                        outBarrierBlk = 0u;
+                        outIsLava = false;
+                        uint cnt = min(s_detLakeCnt, DET_LAKE_CAP);
+                        if (cnt == 0u) {
+                            return false;
+                        }
+                        // Water integrity guardrail: never place surface lava/water lakes over oceans or rivers!
+                        if (ENABLE_FLUID && !FLUID_IS_LAVA && terrainTop < SEA_LEVEL_REL) {
+                            return false;
+                        }
+                        for (uint lk = 0u; lk < cnt; lk++) {
+                            if (s_detLakeValid[lk] == 0u) continue;
+                            ivec4 meta = s_detLakeMeta[lk];
+                            int lx = wx - (meta.x - 8);
+                            int lz = wz - (meta.y - 8);
+                            if (lx < 0 || lx > 15 || lz < 0 || lz > 15) continue;
+                            int oyRel = s_detLakeOriginY[lk];
+                            int baseRelY = oyRel - 4;
+                            // Skip columns on sheer cliffs completely below the lake basin floor
+                            if (terrainTop < baseRelY + 2) continue;
+
+                            int baseE = int(lk) * 7;
+                            int nEll = meta.w;
+                            uint inMask = 0u;
+                            for (int ly = 1; ly <= 6; ly++) {
+                                if (detLakePointInside(baseE, nEll, lx, ly, lz)) {
+                                    inMask |= (1u << uint(ly));
+                                }
+                            }
+                            uint rimMask = 0u;
+                            for (int ly = 0; ly <= 7; ly++) {
+                                if (((inMask >> uint(ly)) & 1u) != 0u) continue;
+                                bool adj = ((ly > 0) && (((inMask >> uint(ly - 1)) & 1u) != 0u))
+                                        || ((ly < 7) && (((inMask >> uint(ly + 1)) & 1u) != 0u))
+                                        || (lx > 0 && detLakePointInside(baseE, nEll, lx - 1, ly, lz))
+                                        || (lx < 15 && detLakePointInside(baseE, nEll, lx + 1, ly, lz))
+                                        || (lz > 0 && detLakePointInside(baseE, nEll, lx, ly, lz - 1))
+                                        || (lz < 15 && detLakePointInside(baseE, nEll, lx, ly, lz + 1));
+                                if (adj) {
+                                    rimMask |= (1u << uint(ly));
+                                }
+                            }
+                            if (inMask != 0u || rimMask != 0u) {
+                                int si = meta.z;
+                                outInsideMask = inMask;
+                                outBorderMask = rimMask;
+                                outBaseRelY = baseRelY;
+                                outFluidBlk = uint(DET_LAKE_B[si].x);
+                                outBarrierBlk = uint(DET_LAKE_B[si].y);
+                                outIsLava = (DET_LAKE_A[si].w != 0);
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    """);
+        }
+
+        if (!deltaSpecs.isEmpty()) {
+            int deltaLen = deltaSpecs.size();
+            sb.append("\n// --- Deterministic Basalt Deltas Lava/Magma Puddles (DeltaFeature) ---\n");
+            sb.append("const ivec4 DET_DELTA_A[").append(deltaLen).append("] = ivec4[](");
+            for (int i = 0; i < deltaLen; i++) {
+                if (i > 0) sb.append(", ");
+                DeltaSpec ds = deltaSpecs.get(i);
+                sb.append("ivec4(").append(ds.stepIdx()).append(", ").append(ds.featureIdx())
+                        .append(", ").append(ds.contentsBlockId()).append(", ").append(ds.rimBlockId()).append(")");
+            }
+            sb.append(");\n");
+            sb.append("const ivec4 DET_DELTA_B[").append(deltaLen).append("] = ivec4[](");
+            for (int i = 0; i < deltaLen; i++) {
+                if (i > 0) sb.append(", ");
+                DeltaSpec ds = deltaSpecs.get(i);
+                sb.append("ivec4(").append(ds.sizeMin()).append(", ").append(ds.sizeMax())
+                        .append(", ").append(ds.rimMin()).append(", ").append(ds.rimMax()).append(")");
+            }
+            sb.append(");\n");
+            sb.append("""
+                    void applyDetDeltas(
+                            int wx, int wz, uint spanBiome, int sTop, int colMaxSlope,
+                            int segBegin, int segEnd,
+                            int allSegBot[32], int allSegTop[32], inout uint allSegBlk[32]
+                    ) {
+                        uint dm = getBiomeDetDeltaMask(spanBiome);
+                        // Guard against Nether ceiling bedrock roof and thick unsplit buried segments
+                        if (dm == 0u || segBegin >= segEnd || colMaxSlope > 1 || sTop <= SEA_LEVEL_REL
+                                || sTop >= NOISE_HEIGHT - 2
+                                || (allSegTop[segBegin] - allSegBot[segBegin]) > 2) {
+                            return;
+                        }
+                        const int DELTA_CELL = 10;
+                        int baseCx = floorDiv(wx, DELTA_CELL);
+                        int baseCz = floorDiv(wz, DELTA_CELL);
+                        uint seedBase = DET_WORLD_SEED.x ^ DET_WORLD_SEED.y ^ 0xDE17A501u;
+                        for (int si = 0; si < DET_DELTA_SPEC_COUNT; si++) {
+                            if (((dm >> uint(si)) & 1u) == 0u) continue;
+                            ivec4 da = DET_DELTA_A[si];
+                            ivec4 db = DET_DELTA_B[si];
+                            uint salt = seedBase ^ uint(da.x * 10000 + da.y);
+                            uint bestKind = 0u; // 1 = rim, 2 = contents
+                            for (int oz = -1; oz <= 1; oz++) {
+                                for (int ox = -1; ox <= 1; ox++) {
+                                    int cx = baseCx + ox;
+                                    int cz = baseCz + oz;
+                                    uint h = hashU32(cx, cz, salt);
+                                    // ~38% of flat basalt cells host a recessed lava/magma delta puddle
+                                    if ((h & 0xFFu) >= 98u) continue;
+                                    int px = cx * DELTA_CELL + 2 + int((h >> 8u) % 6u);
+                                    int pz = cz * DELTA_CELL + 2 + int((h >> 12u) % 6u);
+                                    int sizeSpan = max(1, db.y - db.x + 1);
+                                    int szX = db.x + int((h >> 16u) % uint(sizeSpan));
+                                    int szZ = db.x + int((h >> 20u) % uint(sizeSpan));
+                                    int maxManh = max(szX, szZ);
+                                    int adx = abs(wx - px);
+                                    int adz = abs(wz - pz);
+                                    if (adx > szX || adz > szZ || (adx + adz) > maxManh) continue;
+                                    bool hasRim = ((h >> 24u) % 10u) < 9u;
+                                    int rimSpan = max(1, db.w - db.z + 1);
+                                    int rOff = hasRim ? (db.z + int((h >> 28u) % uint(rimSpan))) : 0;
+                                    if (rOff > 0 && (adx + adz) >= max(1, maxManh - rOff)) {
+                                        if (bestKind < 1u) bestKind = 1u;
+                                    } else {
+                                        bestKind = 2u;
+                                    }
+                                }
+                            }
+                            if (bestKind == 2u && da.z != 0) {
+                                allSegBlk[segBegin] = uint(da.z);
+                                return;
+                            } else if (bestKind == 1u && da.w != 0) {
+                                allSegBlk[segBegin] = uint(da.w);
+                            }
+                        }
+                    }
+                    """);
+        }
 
         return sb.toString();
     }

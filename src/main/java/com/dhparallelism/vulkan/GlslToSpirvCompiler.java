@@ -163,6 +163,11 @@ public final class GlslToSpirvCompiler {
             if (bytes.length < 16 || (bytes.length % 4) != 0) {
                 return null;
             }
+            // Validate SPIR-V magic number (0x07230203 little-endian) to reject truncated/corrupt files
+            if ((bytes[0] & 0xFF) != 0x03 || (bytes[1] & 0xFF) != 0x02
+                    || (bytes[2] & 0xFF) != 0x23 || (bytes[3] & 0xFF) != 0x07) {
+                return null;
+            }
             ByteBuffer buf = MemoryUtil.memAlloc(bytes.length);
             buf.put(bytes).flip();
             return buf;
@@ -176,14 +181,31 @@ public final class GlslToSpirvCompiler {
         if (file == null) {
             return;
         }
+        Path tmp = null;
         try {
             Files.createDirectories(file.getParent());
             byte[] bytes = new byte[spirv.remaining()];
             int pos = spirv.position();
             spirv.get(bytes);
             spirv.position(pos);
-            Files.write(file, bytes);
+            tmp = file.resolveSibling(key + "." + Thread.currentThread().threadId() + "." + System.nanoTime() + ".tmp");
+            Files.write(tmp, bytes);
+            try {
+                Files.move(tmp, file,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            tmp = null;
         } catch (Throwable ignored) {
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 

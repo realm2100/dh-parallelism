@@ -28,7 +28,8 @@ public final class NoiseLayerTable {
     public enum AxisMapping {
         XYZ,
         XZ0,
-        ZX0
+        ZX0,
+        END_ISLAND
     }
 
     public record OctaveEntry(
@@ -88,7 +89,7 @@ public final class NoiseLayerTable {
         octaves.add(new OctaveEntry(
                 idx,
                 Kind.SIMPLEX,
-                AxisMapping.XYZ,
+                AxisMapping.END_ISLAND,
                 permBase,
                 NoiseReflector.getOffsetX(simplex),
                 NoiseReflector.getOffsetY(simplex),
@@ -258,6 +259,9 @@ public final class NoiseLayerTable {
      * (a multiple of 256), reducing (wrap(origin * freq) + offset) mod 256 preserves exact Perlin values
      * while keeping GPU FP32 coordinates small even at millions of blocks from spawn.
      */
+    private static final double SIMPLEX_F2 = 0.5 * (Math.sqrt(3.0) - 1.0);
+    private static final double SIMPLEX_G2 = (3.0 - Math.sqrt(3.0)) / 6.0;
+
     public void writeOctavePhases(IntBuffer dst, int intOffset, int originBlockX, int originBlockZ) {
         int pos = intOffset;
         for (OctaveEntry oct : octaves) {
@@ -265,16 +269,26 @@ public final class NoiseLayerTable {
             double py;
             double pz;
             if (oct.kind == Kind.SIMPLEX) {
-                if (oct.axisMapping == AxisMapping.XZ0) {
-                    // 2D SimplexNoise.get(x, z) adds offsetX to x and offsetY to z (not 256-periodic)
-                    px = originBlockX * oct.freqXZ + oct.offsetX;
-                    py = oct.offsetY;
-                    pz = originBlockZ * oct.freqXZ + oct.offsetY;
-                } else {
+                if (oct.axisMapping == AxisMapping.END_ISLAND) {
                     // EndIslandFunction passes world coords directly
                     px = oct.offsetX;
                     py = oct.offsetY;
                     pz = oct.offsetZ;
+                } else {
+                    // 2D SimplexNoise.get(x, z) adds offsetX to x and offsetY to z.
+                    // Reduce (px, pz) by exact multiples of 256 on the skewed simplex lattice so
+                    // GPU FP32 retains full sub-block precision even at X/Z = 30,000,000.
+                    double rawX = originBlockX * oct.freqXZ + oct.offsetX;
+                    double rawZ = originBlockZ * oct.freqXZ + oct.offsetY;
+                    double s = (rawX + rawZ) * SIMPLEX_F2;
+                    long cellI = (long) Math.floor(rawX + s);
+                    long cellJ = (long) Math.floor(rawZ + s);
+                    double di = Math.floorDiv(cellI, 256L) * 256.0;
+                    double dj = Math.floorDiv(cellJ, 256L) * 256.0;
+                    double t = (di + dj) * SIMPLEX_G2;
+                    px = rawX - (di - t);
+                    py = oct.offsetY;
+                    pz = rawZ - (dj - t);
                 }
             } else if (oct.axisMapping == AxisMapping.ZX0) {
                 // ShiftB evaluates noise(z * 0.25, x * 0.25, 0)

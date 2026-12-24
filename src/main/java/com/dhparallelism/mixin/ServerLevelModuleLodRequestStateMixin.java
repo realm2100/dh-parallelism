@@ -23,7 +23,7 @@ public abstract class ServerLevelModuleLodRequestStateMixin {
     ) {
         WorldGeneratorManager manager = DhParallelismMod.getManager();
         if (manager != null && level != null) {
-            manager.ensureGeneratorBound(level, level.getLevelWrapper());
+            manager.ensureGeneratorBound(level.getLevelWrapper());
         }
     }
 }

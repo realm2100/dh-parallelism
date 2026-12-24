@@ -12,11 +12,14 @@ import com.seibel.distanthorizons.api.methods.events.abstractEvents.DhApiLevelLo
 import com.seibel.distanthorizons.api.methods.events.abstractEvents.DhApiLevelUnloadEvent;
 import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiEventParam;
 import com.seibel.distanthorizons.api.objects.DhApiResult;
-import com.seibel.distanthorizons.core.level.IDhServerLevel;
+import com.seibel.distanthorizons.core.api.internal.SharedApi;
+import com.seibel.distanthorizons.core.file.fullDatafile.V2.FullDataSourceProviderV2;
+import com.seibel.distanthorizons.core.level.IDhClientLevel;
+import com.seibel.distanthorizons.core.level.IDhLevel;
+import com.seibel.distanthorizons.core.world.AbstractDhWorld;
 import com.seibel.distanthorizons.coreapi.DependencyInjection.WorldGeneratorInjector;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
@@ -26,9 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Manages the shared VulkanComputeContext and registers/unregisters per-dimension GpuLodWorldGenerator
@@ -37,12 +38,11 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class WorldGeneratorManager {
     private final DhParallelismConfig config;
     private final GenerationMetrics metrics = new GenerationMetrics();
+    private final VirtualLodService virtualLodService;
     private final Map<String, GpuLodWorldGenerator> activeGenerators = new ConcurrentHashMap<>();
-    private final Map<String, GpuChunkStepAccelerator> chunkAccelerators = new ConcurrentHashMap<>();
-    private final Map<String, ChunkAccelInitSpec> accelInitSpecs = new ConcurrentHashMap<>();
-    private final Set<String> accelInitializing = ConcurrentHashMap.newKeySet();
+    private final Map<String, GpuLodWorldGenerator> clientVirtualGenerators = new ConcurrentHashMap<>();
     private final Map<String, String> fallbackReasons = new ConcurrentHashMap<>();
-    private final AtomicLong lifecycleEpoch = new AtomicLong(0);
+    private volatile int lastVisualConfigHash;
 
     private volatile VulkanComputeContext vulkanContext;
     private volatile String vulkanInitError;
@@ -79,17 +79,26 @@ public final class WorldGeneratorManager {
         };
     }
 
-    private record ChunkAccelInitSpec(
-            String dimId,
-            NoiseGeneratorSettings settings,
-            RandomState randomState,
-            BiomeSource biomeSource,
-            boolean hasSkyLight,
-            boolean hasCeiling
-    ) {}
-
     public WorldGeneratorManager(DhParallelismConfig config) {
         this.config = config;
+        this.virtualLodService = new VirtualLodService(this, config);
+        this.lastVisualConfigHash = computeVisualConfigHash(config);
+    }
+
+    private static int computeVisualConfigHash(DhParallelismConfig c) {
+        int h = 17;
+        h = 31 * h + (c.enabled ? 1 : 0);
+        h = 31 * h + (c.enableProceduralTrees ? 1 : 0);
+        h = 31 * h + (c.enableProceduralIceFeatures ? 1 : 0);
+        h = 31 * h + (c.enableSnowAndIce ? 1 : 0);
+        h = 31 * h + (c.enableSurfaceFoliage ? 1 : 0);
+        h = 31 * h + (c.enableSurfaceLakes ? 1 : 0);
+        h = 31 * h + (c.enableSurfaceRavines ? 1 : 0);
+        h = 31 * h + (c.enableOverworldStructures ? 1 : 0);
+        h = 31 * h + (c.enableVillageStructures ? 1 : 0);
+        h = 31 * h + (c.enableNetherStructures ? 1 : 0);
+        h = 31 * h + (c.enableEndStructures ? 1 : 0);
+        return h;
     }
 
     public void registerDhEvents() {
@@ -133,10 +142,6 @@ public final class WorldGeneratorManager {
      * (guaranteed before DH constructs WorldGenerationQueue) and DhApiLevelLoadEvent.
      */
     public synchronized void ensureGeneratorBound(IDhApiLevelWrapper levelWrapper) {
-        ensureGeneratorBound(null, levelWrapper);
-    }
-
-    public synchronized void ensureGeneratorBound(IDhServerLevel dhServerLevel, IDhApiLevelWrapper levelWrapper) {
         if (levelWrapper == null || levelWrapper.getLevelType() != EDhApiLevelType.SERVER_LEVEL) {
             return;
         }
@@ -152,20 +157,13 @@ public final class WorldGeneratorManager {
             return;
         }
 
-        // If already bound for this levelWrapper, just ensure chunkDelegate is attached
-        if (WorldGeneratorInjector.INSTANCE.get(levelWrapper) instanceof GpuLodWorldGenerator bound) {
-            if (dhServerLevel != null) {
-                bound.attachChunkDelegate(dhServerLevel);
-            }
+        if (WorldGeneratorInjector.INSTANCE.get(levelWrapper) instanceof GpuLodWorldGenerator) {
             return;
         }
 
         // If already compiled and active for this dimension, bind it and return immediately
         GpuLodWorldGenerator existing = activeGenerators.get(dimId);
         if (existing != null && existing.isGpuActive()) {
-            if (dhServerLevel != null) {
-                existing.attachChunkDelegate(dhServerLevel);
-            }
             DhApi.worldGenOverrides.registerWorldGeneratorOverride(levelWrapper, existing);
             return;
         }
@@ -197,27 +195,20 @@ public final class WorldGeneratorManager {
                     noiseGen.getBiomeSource(),
                     levelWrapper.hasSkyLight(),
                     levelWrapper.hasCeiling(),
-                    config
+                    config,
+                    serverLevel.registryAccess(),
+                    serverLevel.getStructureTemplateManager()
             );
 
-            if (config.dumpGeneratedShaders) {
+            if (Boolean.getBoolean("dhp.dumpShaders")) {
                 dumpShader(dimId, compiled.glslSource());
             }
 
             GpuLodWorldGenerator generator = new GpuLodWorldGenerator(
                     dimId, levelWrapper, compiled, vk, config, metrics);
-            if (dhServerLevel != null) {
-                generator.attachChunkDelegate(dhServerLevel);
-            }
-
-            ChunkAccelInitSpec accelSpec = new ChunkAccelInitSpec(
-                    dimId, settings, randomState, noiseGen.getBiomeSource(),
-                    levelWrapper.hasSkyLight(), levelWrapper.hasCeiling());
-            accelInitSpecs.put(dimId, accelSpec);
 
             DhApiResult<Void> result = DhApi.worldGenOverrides.registerWorldGeneratorOverride(levelWrapper, generator);
             if (!result.success) {
-                accelInitSpecs.remove(dimId);
                 generator.close();
                 fallbackReasons.put(dimId, "DH rejected override");
                 DhParallelismMod.LOGGER.warn("Distant Horizons rejected GPU worldgen override for {}: {}",
@@ -231,12 +222,6 @@ public final class WorldGeneratorManager {
                 previous.close();
             }
 
-            // Build GPU accelerator for real detail-0 chunk generation (StepBiomes + StepTerrain)
-            // asynchronously on a background daemon thread so world load never stalls!
-            if (config.parityMode && config.gpuAccelerateChunkSteps) {
-                scheduleChunkAcceleratorInit(accelSpec, vk, lifecycleEpoch.get());
-            }
-
             double compileMs = (System.nanoTime() - compileStart) / 1_000_000.0;
             DhParallelismMod.LOGGER.info(
                     "Activated Vulkan GPU LOD generator for {} on {} in {} ms ({} noise octaves, {} biomes, {} blocks, detail 0..{})",
@@ -246,7 +231,7 @@ public final class WorldGeneratorManager {
                     compiled.noiseTable().getOctaveCount(),
                     compiled.biomes().biomePalette().size(),
                     compiled.materials().blockPalette().size(),
-                    config.maxDetailLevel
+                    DhParallelismConfig.MAX_SUPPORTED_DETAIL_LEVEL
             );
         } catch (Throwable t) {
             fallbackReasons.put(dimId, "shader compile error");
@@ -258,65 +243,128 @@ public final class WorldGeneratorManager {
         }
     }
 
-    private void scheduleChunkAcceleratorInit(ChunkAccelInitSpec spec, VulkanComputeContext vk, long epoch) {
-        if (vk == null || vk.isClosed() || chunkAccelerators.containsKey(spec.dimId())) {
-            return;
-        }
-        if (!accelInitializing.add(spec.dimId())) {
-            return;
-        }
-        Thread initThread = new Thread(() -> {
-            try {
-                if (epoch != lifecycleEpoch.get() || !activeGenerators.containsKey(spec.dimId()) || vk.isClosed()) {
-                    return;
-                }
-                long t0 = System.nanoTime();
-                GpuChunkStepAccelerator accel = new GpuChunkStepAccelerator(
-                        spec.dimId(), spec.settings(), spec.randomState(), spec.biomeSource(),
-                        spec.hasSkyLight(), spec.hasCeiling(), vk, config);
-                boolean installed = false;
-                synchronized (WorldGeneratorManager.this) {
-                    if (epoch == lifecycleEpoch.get() && activeGenerators.containsKey(spec.dimId()) && !vk.isClosed()) {
-                        GpuChunkStepAccelerator oldAccel = chunkAccelerators.put(spec.dimId(), accel);
-                        if (oldAccel != null) {
-                            oldAccel.close();
-                        }
-                        installed = true;
-                    }
-                }
-                if (!installed) {
-                    accel.close();
-                    return;
-                }
-                DhParallelismMod.LOGGER.info("Ready: GPU StepBiomes + StepTerrain accelerator for {} in {} ms",
-                        spec.dimId(), String.format("%.1f", (System.nanoTime() - t0) / 1_000_000.0));
-            } catch (Throwable accelErr) {
-                DhParallelismMod.LOGGER.warn(
-                        "Failed to initialize GPU chunk-step accelerator for {}; detail-0 chunks will run on CPU",
-                        spec.dimId(), accelErr);
-            } finally {
-                accelInitializing.remove(spec.dimId());
-            }
-        }, "DH-Parallelism-ChunkInit-" + spec.dimId().replace(':', '_'));
-        initThread.setDaemon(true);
-        initThread.setPriority(Thread.MIN_PRIORITY);
-        initThread.start();
-    }
-
     /**
      * Called when config values are modified live via Mod Menu or /dhparallelism commands.
      */
     public synchronized void onConfigUpdated() {
-        if (config.enabled && config.parityMode && config.gpuAccelerateChunkSteps) {
-            VulkanComputeContext vk = vulkanContext;
-            if (vk != null && !vk.isClosed()) {
-                long epoch = lifecycleEpoch.get();
-                for (ChunkAccelInitSpec spec : accelInitSpecs.values()) {
-                    if (activeGenerators.containsKey(spec.dimId()) && !chunkAccelerators.containsKey(spec.dimId())) {
-                        scheduleChunkAcceleratorInit(spec, vk, epoch);
+        virtualLodService.updateMemoryBudgetMb(config.virtualLodCacheMemoryMb);
+
+        int newVisualHash = computeVisualConfigHash(config);
+        boolean visualChanged = (newVisualHash != lastVisualConfigHash);
+        lastVisualConfigHash = newVisualHash;
+
+        if (visualChanged) {
+            virtualLodService.clearCacheOnly();
+            if (config.enabled) {
+                scheduleRebindLoadedServerLevelsIfNeeded();
+            }
+            refreshLoadedDhLevelsForConfigChange(config.enabled);
+        }
+    }
+
+    /**
+     * Handles live config transitions where {@code config.enabled} was toggled {@code false -> true}
+     * after worlds loaded, or where structure toggles were enabled after initially compiling without
+     * landmark structures. Compiles/binds asynchronously so the Mod Menu UI thread never stalls.
+     */
+    private void scheduleRebindLoadedServerLevelsIfNeeded() {
+        java.util.List<IDhApiLevelWrapper> toBind = new java.util.ArrayList<>();
+        java.util.Set<String> dimsNeedingRecompile = new java.util.HashSet<>();
+        boolean wantsLandmarks = config.getLandmarkFamilyMask() != 0;
+        try {
+            AbstractDhWorld dhWorld = SharedApi.getAbstractDhWorld();
+            if (dhWorld == null) {
+                return;
+            }
+            for (IDhLevel lvl : dhWorld.getAllLoadedLevels()) {
+                if (lvl == null) {
+                    continue;
+                }
+                IDhApiLevelWrapper wrapper = lvl.getLevelWrapper();
+                if (wrapper == null || wrapper.getLevelType() != EDhApiLevelType.SERVER_LEVEL) {
+                    continue;
+                }
+                if (!(wrapper.getWrappedMcObject() instanceof ServerLevel serverLevel)) {
+                    continue;
+                }
+                String dimId = serverLevel.dimension().identifier().toString();
+                GpuLodWorldGenerator existing = activeGenerators.get(dimId);
+                if (existing == null || !existing.isGpuActive()) {
+                    toBind.add(wrapper);
+                } else if (wantsLandmarks && !existing.hasLandmarksCompiled()) {
+                    toBind.add(wrapper);
+                    dimsNeedingRecompile.add(dimId);
+                }
+            }
+        } catch (Throwable ignored) {
+            return;
+        }
+
+        if (toBind.isEmpty()) {
+            return;
+        }
+
+        Thread rebindThread = new Thread(() -> {
+            for (IDhApiLevelWrapper wrapper : toBind) {
+                if (!config.enabled) {
+                    return;
+                }
+                synchronized (WorldGeneratorManager.this) {
+                    if (wrapper.getWrappedMcObject() instanceof ServerLevel sl) {
+                        String dimId = sl.dimension().identifier().toString();
+                        if (dimsNeedingRecompile.contains(dimId)) {
+                            GpuLodWorldGenerator old = activeGenerators.remove(dimId);
+                            if (old != null) {
+                                old.beginFastShutdown();
+                                try {
+                                    old.close();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            try {
+                                WorldGeneratorInjector.INSTANCE.unbind(wrapper);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    ensureGeneratorBound(wrapper);
+                }
+            }
+            virtualLodService.clearCacheOnly();
+            refreshLoadedDhLevelsForConfigChange(true);
+        }, "DH-Parallelism-ConfigRebind");
+        rebindThread.setDaemon(true);
+        rebindThread.start();
+    }
+
+    private void refreshLoadedDhLevelsForConfigChange(boolean cancelPendingRetrievals) {
+        try {
+            AbstractDhWorld dhWorld = SharedApi.getAbstractDhWorld();
+            if (dhWorld == null) {
+                return;
+            }
+            for (IDhLevel lvl : dhWorld.getAllLoadedLevels()) {
+                if (lvl == null) {
+                    continue;
+                }
+                if (cancelPendingRetrievals) {
+                    FullDataSourceProviderV2 provider = lvl.getFullDataProvider();
+                    if (provider != null) {
+                        try {
+                            // Safely drains waiting retrieval tasks without nulling DH's worldGenQueueRef
+                            provider.removeRetrievalRequestIf(pos -> true);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                if (lvl instanceof IDhClientLevel cl) {
+                    try {
+                        cl.clearRenderCache(false);
+                    } catch (Throwable ignored) {
                     }
                 }
             }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -327,19 +375,19 @@ public final class WorldGeneratorManager {
         Object rawLevel = levelWrapper.getWrappedMcObject();
         if (rawLevel instanceof ServerLevel serverLevel) {
             String dimId = serverLevel.dimension().identifier().toString();
-            lifecycleEpoch.incrementAndGet();
             fallbackReasons.remove(dimId);
-            accelInitSpecs.remove(dimId);
+            virtualLodService.clearDimension(dimId);
             GpuLodWorldGenerator gen = activeGenerators.remove(dimId);
             if (gen != null) {
                 gen.close();
             }
-            GpuChunkStepAccelerator accel = chunkAccelerators.remove(dimId);
-            if (accel != null) {
-                accel.close();
-            }
             if (vulkanContext != null && !vulkanContext.isClosed()) {
                 vulkanContext.savePipelineCache();
+            }
+        } else {
+            String dimId = VirtualLodService.resolveDimensionId(levelWrapper);
+            if (dimId != null) {
+                virtualLodService.clearDimension(dimId);
             }
         }
     }
@@ -355,28 +403,45 @@ public final class WorldGeneratorManager {
     }
 
     /**
+     * Non-blocking fast abort called when the client starts disconnecting (Save &amp; Quit):
+     * immediately completes all pending virtual LOD &amp; GPU batch futures and wakes pacing sleeps
+     * so Distant Horizons' client/server shutdown never stalls waiting on background LOD tasks.
+     */
+    public void beginDisconnectFastAbort() {
+        virtualLodService.clearAll();
+        for (GpuLodWorldGenerator gen : activeGenerators.values()) {
+            gen.beginFastShutdown();
+        }
+        for (GpuLodWorldGenerator gen : clientVirtualGenerators.values()) {
+            gen.beginFastShutdown();
+        }
+    }
+
+    /**
      * Closes all per-world GPU pipelines cleanly when leaving a world while keeping the shared
      * VulkanComputeContext alive for the lifetime of the JVM (prevents vkDestroyDevice/Instance
      * driver races during world quit and makes subsequent world loads instant).
      */
     public synchronized void shutdownWorldGenerators() {
-        lifecycleEpoch.incrementAndGet();
-        accelInitSpecs.clear();
-        for (GpuLodWorldGenerator gen : activeGenerators.values()) {
+        virtualLodService.clearAll();
+        java.util.List<GpuLodWorldGenerator> allGenerators = new java.util.ArrayList<>(
+                activeGenerators.size() + clientVirtualGenerators.size());
+        allGenerators.addAll(activeGenerators.values());
+        allGenerators.addAll(clientVirtualGenerators.values());
+        activeGenerators.clear();
+        clientVirtualGenerators.clear();
+
+        // Phase 1: signal ALL generators (server + client multiplayer) to abort & wake sleepers in parallel
+        for (GpuLodWorldGenerator gen : allGenerators) {
+            gen.beginFastShutdown();
+        }
+        // Phase 2: await worker termination & destroy Vulkan pipelines BEFORE context teardown
+        for (GpuLodWorldGenerator gen : allGenerators) {
             try {
                 gen.close();
             } catch (Throwable ignored) {
             }
         }
-        activeGenerators.clear();
-
-        for (GpuChunkStepAccelerator accel : chunkAccelerators.values()) {
-            try {
-                accel.close();
-            } catch (Throwable ignored) {
-            }
-        }
-        chunkAccelerators.clear();
         fallbackReasons.clear();
 
         if (vulkanContext != null && !vulkanContext.isClosed()) {
@@ -410,21 +475,43 @@ public final class WorldGeneratorManager {
         return metrics;
     }
 
+    public VirtualLodService getVirtualLodService() {
+        return virtualLodService;
+    }
+
+    public void registerClientVirtualGenerator(String dimId, GpuLodWorldGenerator generator) {
+        if (dimId != null && generator != null) {
+            clientVirtualGenerators.put(dimId, generator);
+        }
+    }
+
+    public void unregisterClientVirtualGenerator(String dimId, GpuLodWorldGenerator generator) {
+        if (dimId != null && generator != null) {
+            clientVirtualGenerators.remove(dimId, generator);
+        }
+    }
+
+    public GpuLodWorldGenerator getVirtualGeneratorFor(String dimId) {
+        if (dimId == null) {
+            return null;
+        }
+        GpuLodWorldGenerator serverGen = activeGenerators.get(dimId);
+        if (serverGen != null && serverGen.isGpuActive()) {
+            return serverGen;
+        }
+        GpuLodWorldGenerator clientGen = clientVirtualGenerators.get(dimId);
+        if (clientGen != null && clientGen.isGpuActive()) {
+            return clientGen;
+        }
+        return null;
+    }
+
     public Collection<GpuLodWorldGenerator> getActiveGenerators() {
         return activeGenerators.values();
     }
 
     public GpuLodWorldGenerator getGeneratorFor(String dimId) {
         return activeGenerators.get(dimId);
-    }
-
-    public GpuChunkStepAccelerator getChunkAccelerator(ServerLevel serverLevel) {
-        if (!config.enabled || !config.gpuAccelerateChunkSteps || serverLevel == null) {
-            return null;
-        }
-        String dimId = serverLevel.dimension().identifier().toString();
-        GpuChunkStepAccelerator accel = chunkAccelerators.get(dimId);
-        return (accel != null && !accel.isClosed()) ? accel : null;
     }
 
     public String getFallbackReason(String dimId) {

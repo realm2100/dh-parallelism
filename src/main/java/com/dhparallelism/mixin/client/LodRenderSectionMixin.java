@@ -1,12 +1,16 @@
 package com.dhparallelism.mixin.client;
 
 import com.dhparallelism.client.LodRenderSectionEmptyState;
+import com.dhparallelism.generator.VirtualLodService;
 import com.seibel.distanthorizons.api.interfaces.render.renderDef.AbstractDhApiRenderDefinition;
 import com.seibel.distanthorizons.api.enums.rendering.EDhApiTerrainVertexFormat;
 import com.seibel.distanthorizons.core.dataObjects.render.ColumnRenderSource;
 import com.seibel.distanthorizons.core.dataObjects.render.bufferBuilding.LodBufferContainer;
+import com.seibel.distanthorizons.core.dataObjects.render.bufferBuilding.LodQuadBuilder;
 import com.seibel.distanthorizons.core.enums.EDhDirection;
+import com.seibel.distanthorizons.core.file.fullDatafile.V2.FullDataSourceProviderV2;
 import com.seibel.distanthorizons.core.render.QuadTree.LodRenderSection;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -22,13 +26,20 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * Tracks whether a {@link LodRenderSection}'s active {@link LodBufferContainer} was built from an
- * empty (missing-in-SQLite / ungenerated) data source.
- *
- * <p>Uses a {@link WeakReference} identity check against {@code this.renderBufferContainer} so the
- * empty-to-populated transition is atomic with DH's buffer swap and never retains closed buffers.
+ * empty (missing-in-SQLite / ungenerated) data source, and pins the section + its 4 cardinal
+ * neighbors in {@code VirtualLodCache} while actively building a mesh so LRU eviction never causes
+ * chunk-border walls or translucent water seams.
  */
 @Mixin(value = LodRenderSection.class, remap = false)
 public class LodRenderSectionMixin implements LodRenderSectionEmptyState {
+
+    @Shadow
+    @Final
+    public long pos;
+
+    @Shadow
+    @Final
+    private FullDataSourceProviderV2 fullDataSourceProvider;
 
     @Shadow
     public volatile LodBufferContainer renderBufferContainer;
@@ -38,6 +49,44 @@ public class LodRenderSectionMixin implements LodRenderSectionEmptyState {
 
     @Unique
     private volatile WeakReference<LodBufferContainer> dhParallelism$emptyBufferRef;
+
+    @Unique
+    private final Object dhParallelism$pinLock = new Object();
+
+    @Unique
+    private boolean dhParallelism$neighborhoodPinned;
+
+    @Inject(
+            method = "getAndBuildRenderData()Lcom/seibel/distanthorizons/core/dataObjects/render/bufferBuilding/LodQuadBuilder;",
+            at = @At("HEAD")
+    )
+    private void dhParallelism$pinVirtualNeighborhoodBeforeMesh(CallbackInfoReturnable<LodQuadBuilder> cir) {
+        VirtualLodService service = VirtualLodService.getInstance();
+        if (service != null && service.isVirtualStreamingActiveForProvider(this.fullDataSourceProvider)) {
+            synchronized (this.dhParallelism$pinLock) {
+                if (!this.dhParallelism$neighborhoodPinned) {
+                    service.pinNeighborhood(this.fullDataSourceProvider, this.pos);
+                    this.dhParallelism$neighborhoodPinned = true;
+                }
+            }
+        }
+    }
+
+    @Inject(
+            method = "getAndBuildRenderData()Lcom/seibel/distanthorizons/core/dataObjects/render/bufferBuilding/LodQuadBuilder;",
+            at = @At("RETURN")
+    )
+    private void dhParallelism$unpinVirtualNeighborhoodAfterMesh(CallbackInfoReturnable<LodQuadBuilder> cir) {
+        synchronized (this.dhParallelism$pinLock) {
+            if (this.dhParallelism$neighborhoodPinned) {
+                this.dhParallelism$neighborhoodPinned = false;
+                VirtualLodService service = VirtualLodService.getInstance();
+                if (service != null) {
+                    service.unpinNeighborhood(this.fullDataSourceProvider, this.pos);
+                }
+            }
+        }
+    }
 
     @Inject(
             method = "getRenderSourceForPos(JLcom/seibel/distanthorizons/core/enums/EDhDirection;Lcom/seibel/distanthorizons/api/interfaces/render/renderDef/AbstractDhApiRenderDefinition;)Lcom/seibel/distanthorizons/core/dataObjects/render/ColumnRenderSource;",
@@ -80,6 +129,15 @@ public class LodRenderSectionMixin implements LodRenderSectionEmptyState {
 
     @Inject(method = "close()V", at = @At("TAIL"))
     private void dhParallelism$clearEmptyStateOnClose(CallbackInfo ci) {
+        synchronized (this.dhParallelism$pinLock) {
+            if (this.dhParallelism$neighborhoodPinned) {
+                this.dhParallelism$neighborhoodPinned = false;
+                VirtualLodService service = VirtualLodService.getInstance();
+                if (service != null) {
+                    service.unpinNeighborhood(this.fullDataSourceProvider, this.pos);
+                }
+            }
+        }
         this.dhParallelism$buildingEmptyDataSource = false;
         this.dhParallelism$emptyBufferRef = null;
     }

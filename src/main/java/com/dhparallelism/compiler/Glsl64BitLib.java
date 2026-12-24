@@ -68,6 +68,7 @@ public final class Glsl64BitLib {
                     return uvec2((a.x >> n) | (a.y << (32u - n)), a.y >> n);
                 }
                 U64 u64Rotl(U64 a, uint n) {
+                    if (n == 0u) return a;
                     return u64Or(u64Shl(a, n), u64Shr(a, 64u - n));
                 }
                 U64 u64Mul(U64 a, U64 b) {
@@ -122,7 +123,7 @@ public final class Glsl64BitLib {
                 }
 
                 int wgrNextIntBound(inout XoroRng r, int bound) {
-                    if (bound <= 1) return 0;
+                    if (bound <= 0) return 0;
                     if ((bound & (bound - 1)) == 0) {
                         U64 prod = u64Mul(u64FromInt(bound), u64FromUint(wgrNextBits(r, 31u)));
                         return int(u64Lo(u64Shr(prod, 31u)));

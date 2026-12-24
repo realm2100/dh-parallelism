@@ -4,19 +4,17 @@
   "package": "com.dhparallelism.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
-    "AbstractLodRequestStateMixin",
-    "FeaturePlacerMixin",
+    "FullDataSourceProviderV2Mixin",
+    "FullDataUpdatePropagatorV2Mixin",
+    "FullDataUpdaterV2Mixin",
     "GeneratedFullDataSourceProviderMixin",
-    "ServerLevelModuleLodRequestStateMixin",
-    "StepBiomesMixin",
-    "StepTerrainMixin",
-    "WorldGenerationQueueAccessor",
-    "WorldGenerationQueueMixin"
+    "ServerLevelModuleLodRequestStateMixin"
   ],
   "client": [
     "client.LevelLoadingScreenMixin",
     "client.LodQuadTreeMixin",
-    "client.LodRenderSectionMixin"
+    "client.LodRenderSectionMixin",
+    "client.MinecraftFrameTimeMixin"
   ],
   "injectors": {
     "defaultRequire": 1

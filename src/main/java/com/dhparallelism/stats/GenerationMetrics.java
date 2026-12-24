@@ -21,6 +21,8 @@ public final class GenerationMetrics {
     private volatile double peakChunksPerSecond = 0.0;
     private volatile long lastRecordTimeMs = 0L;
 
+    private static final long IDLE_WINDOW_RESET_NANOS = 5_000_000_000L;
+
     public void recordSection(int widthInColumns, int detailLevel, long gpuNanos, long cpuUnpackNanos) {
         long columns = (long) widthInColumns * widthInColumns;
         // Each column spans (1 << detailLevel) blocks; 1 chunk = 16x16 = 256 blocks
@@ -35,18 +37,27 @@ public final class GenerationMetrics {
         totalCpuUnpackNanos.add(cpuUnpackNanos);
         lastRecordTimeMs = System.currentTimeMillis();
 
-        windowChunks.add(chunks);
         long now = System.nanoTime();
         long start = windowStartNanos.get();
         long elapsed = now - start;
-        if (elapsed >= 1_000_000_000L && windowStartNanos.compareAndSet(start, now)) {
-            long c = windowChunks.sumThenReset();
-            double cps = c * (1_000_000_000.0 / elapsed);
-            lastChunksPerSecond = cps;
-            double prev = smoothedChunksPerSecond;
-            smoothedChunksPerSecond = (prev <= 0.0) ? cps : (prev * 0.6 + cps * 0.4);
-            if (cps > peakChunksPerSecond) {
-                peakChunksPerSecond = cps;
+        if (elapsed > IDLE_WINDOW_RESET_NANOS && windowStartNanos.compareAndSet(start, now)) {
+            // Discard stale pre-idle bucket so resuming after an idle gap never divides one
+            // new section by the entire idle duration.
+            windowChunks.reset();
+            lastChunksPerSecond = 0.0;
+            smoothedChunksPerSecond = 0.0;
+            windowChunks.add(chunks);
+        } else {
+            windowChunks.add(chunks);
+            if (elapsed >= 1_000_000_000L && windowStartNanos.compareAndSet(start, now)) {
+                long c = windowChunks.sumThenReset();
+                double cps = c * (1_000_000_000.0 / elapsed);
+                lastChunksPerSecond = cps;
+                double prev = smoothedChunksPerSecond;
+                smoothedChunksPerSecond = (prev <= 0.0) ? cps : (prev * 0.6 + cps * 0.4);
+                if (cps > peakChunksPerSecond) {
+                    peakChunksPerSecond = cps;
+                }
             }
         }
     }

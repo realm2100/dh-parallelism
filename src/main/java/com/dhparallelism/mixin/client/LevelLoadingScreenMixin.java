@@ -1,5 +1,6 @@
 package com.dhparallelism.mixin.client;
 
+import com.dhparallelism.client.DhParallelismLoadingHud;
 import com.dhparallelism.generator.WorldGeneratorManager;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.gui.Font;
@@ -44,12 +45,12 @@ public abstract class LevelLoadingScreenMixin {
         int dotCount = (int) ((System.currentTimeMillis() / 400L) % 3L) + 1;
         String dots = ".".repeat(dotCount);
 
-        Component title = Component.literal("DH Parallelism: Compiling Vulkan GPU shader (" + compilingDim + ")" + dots)
+        String localizedDim = DhParallelismLoadingHud.localizeDimensionName(compilingDim);
+        Component title = Component.translatable("dhparallelism.loading.title", localizedDim, dots)
                 .withStyle(ChatFormatting.AQUA);
-        Component subtitle = Component.literal(String.format(
-                        Locale.ROOT,
-                        "First-time compile (cached for instant future loads) · %.1fs",
-                        elapsedSec))
+        Component subtitle = Component.translatable(
+                        "dhparallelism.loading.subtitle",
+                        String.format(Locale.ROOT, "%.1f", elapsedSec))
                 .withStyle(ChatFormatting.GRAY);
 
         graphics.centeredText(font, title, x, y - 6, 0xFFFFFFFF);

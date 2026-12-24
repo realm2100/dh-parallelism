@@ -4,6 +4,7 @@ import com.dhparallelism.client.ClientMultiplayerLodManager;
 import com.dhparallelism.client.MultiplayerSeedStore;
 import com.dhparallelism.client.SeedVerifier;
 import com.dhparallelism.compiler.DeterministicFeatureCompiler;
+import com.dhparallelism.compiler.EndCityStructureCompiler;
 import com.dhparallelism.compiler.Glsl64BitLib;
 import com.dhparallelism.compiler.MaterialRuleGlslCompiler;
 import com.dhparallelism.compiler.WorldShaderAssembler;
@@ -32,8 +33,11 @@ import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterLists;
 import net.minecraft.world.level.biome.NoiseBiomeResolver;
 import net.minecraft.world.level.biome.TheEndBiomeSource;
+import net.minecraft.world.level.block.BambooStalkBlock;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.PipeBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BambooLeaves;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
@@ -100,16 +104,12 @@ public class VulkanLodGeneratorTest {
         BiomeSource biomeSource = MultiNoiseBiomeSource.createFromPreset(
                 biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
 
-        DhParallelismConfig cfg = new DhParallelismConfig();
-        cfg.verticalSampleStep = 1; // 1-block precision for strict CPU vs GPU accuracy check
-        cfg.enableProceduralTrees = false; // Raw terrain surface height comparison against NoiseRouter
-        cfg.enableSnowAndIce = false;
-        cfg.enableSurfaceFoliage = false;
-        cfg.computeSlots = 2;
-
         long t0 = System.nanoTime();
+        // 1-block vertical step for strict CPU vs GPU accuracy check (raw terrain without trees/structures)
         WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
-                settings, randomState, biomeSource, true, false, cfg);
+                settings, randomState, biomeSource, true, false,
+                1, DhParallelismConfig.MAX_RUNS_PER_COLUMN, WorldShaderAssembler.MAX_BATCH_TILES,
+                true, true, false, false, false, false, false, false, null, null, true, true);
         ByteBuffer spirv = GlslToSpirvCompiler.compileComputeShader(compiled.glslSource(), "test_overworld.comp");
         double compileMs = (System.nanoTime() - t0) / 1_000_000.0;
         System.out.printf(Locale.ROOT,
@@ -124,7 +124,9 @@ public class VulkanLodGeneratorTest {
                 compiled.noiseTable().buildPermTableArray(),
                 compiled.biomes().rTreeBufferData(),
                 compiled.materials().clayBandBlockIds(),
-                cfg.computeSlots, 64, 1, cfg.maxRunsPerColumn, compiled.paramsBufferInts()
+                compiled.structureAtlasData(),
+                compiled.maxStructurePieceInts(),
+                2, 64, 1, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
         )) {
             verifyDimensionOutput(
                     "overworld_near", pipeline, compiled, randomState, settings, 0, 0, 1, 64, true);
@@ -142,176 +144,6 @@ public class VulkanLodGeneratorTest {
     }
 
     @Test
-    void testGpuChunkBiomesAndTerrainParity() {
-        var noiseSettingsLookup = lookup.lookupOrThrow(Registries.NOISE_SETTINGS);
-        var noiseLookup = lookup.lookupOrThrow(Registries.NOISE);
-        var biomePresetLookup = lookup.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
-
-        NoiseGeneratorSettings settings = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
-        RandomState randomState = RandomState.createForTesting(noiseLookup, TEST_SEED, settings);
-        BiomeSource biomeSource = MultiNoiseBiomeSource.createFromPreset(
-                biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
-
-        // 1. Verify GPU StepBiomes (36 chunks = 6x6 DH batch) against Mojang CPU BiomeSource
-        WorldShaderAssembler.CompiledBiomeChunkShader biomeShader =
-                WorldShaderAssembler.assembleBiomeChunkShader(settings, randomState, biomeSource);
-        ByteBuffer biomeSpirv = GlslToSpirvCompiler.compileComputeShader(
-                biomeShader.glslSource(), "test_chunk_biomes.comp");
-
-        int chunkCount = 36;
-        int quartH = biomeShader.quartHeight();
-        int octCount = Math.max(1, biomeShader.noiseTable().getOctaveCount());
-        int headerInts = biomeShader.paramsHeaderInts();
-        List<Holder<Biome>> biomePalette = biomeShader.biomes().biomePalette();
-
-        try (VulkanComputePipeline biomePipe = new VulkanComputePipeline(
-                vulkan, biomeSpirv,
-                biomeShader.noiseTable().buildPermTableArray(),
-                biomeShader.biomes().rTreeBufferData(),
-                new int[]{0},
-                2, 4, 4, biomeShader.maxBatchChunks(), quartH, biomeShader.paramsBufferInts()
-        )) {
-            int[] gpuOut = new int[chunkCount * 16 * quartH];
-            // Warmup + timed 36-chunk dispatch
-            long gpuNanos = biomePipe.dispatchAndRead(
-                    4, chunkCount,
-                    p -> {
-                        p.put(0, 4);
-                        p.put(1, chunkCount);
-                        p.put(2, octCount);
-                        p.put(3, 0);
-                        for (int i = 0; i < chunkCount; i++) {
-                            int ox = (i % 6) * 16;
-                            int oz = (i / 6) * 16;
-                            p.put(4 + i * 4, ox);
-                            p.put(4 + i * 4 + 1, oz);
-                            p.put(4 + i * 4 + 2, 4);
-                            p.put(4 + i * 4 + 3, 0);
-                            biomeShader.noiseTable().writeOctavePhases(p, headerInts + i * octCount * 4, ox, oz);
-                        }
-                    },
-                    out -> out.get(0, gpuOut, 0, gpuOut.length)
-            );
-
-            NoiseBiomeResolver cpuResolver = biomeSource.createUncachedResolver(randomState);
-            long cpuStart = System.nanoTime();
-            int totalSamples = 0;
-            int exactMatches = 0;
-            int minQuartY = QuartPos.fromBlock(biomeShader.minY());
-            for (int i = 0; i < 6; i++) { // Check 6 chunks across full 3D height
-                int ox = (i % 6) * 16;
-                int oz = (i / 6) * 16;
-                int baseQx = QuartPos.fromBlock(ox);
-                int baseQz = QuartPos.fromBlock(oz);
-                int chunkBase = i * 16 * quartH;
-                for (int qx = 0; qx < 4; qx++) {
-                    for (int qz = 0; qz < 4; qz++) {
-                        for (int qy = 0; qy < quartH; qy += 4) {
-                            Holder<Biome> cpuBiome = cpuResolver.getNoiseBiome(baseQx + qx, minQuartY + qy, baseQz + qz);
-                            int gpuId = gpuOut[chunkBase + (qx * 4 + qz) * quartH + qy];
-                            Holder<Biome> gpuBiome = biomePalette.get(gpuId);
-                            totalSamples++;
-                            if (cpuBiome.equals(gpuBiome)) {
-                                exactMatches++;
-                            }
-                        }
-                    }
-                }
-            }
-            double matchPct = 100.0 * exactMatches / Math.max(1, totalSamples);
-            double cpuMs = (System.nanoTime() - cpuStart) / 1_000_000.0;
-            System.out.printf(Locale.ROOT,
-                    "GPU StepBiomes parity: %d/%d exact (%.2f%%), 36 chunks GPU=%.2f ms (6 chunks sparse CPU=%.2f ms)%n",
-                    exactMatches, totalSamples, matchPct, gpuNanos / 1_000_000.0, cpuMs);
-            assertTrue(matchPct >= 98.0, "Expected >=98% exact GPU biome parity, got " + matchPct + "%");
-        } finally {
-            MemoryUtil.memFree(biomeSpirv);
-        }
-
-        // 2. Verify GPU StepTerrain (36 chunks, STEP_Y=1, exact MaterialRule + isSteep, no fake trees/snow)
-        DhParallelismConfig cfg = new DhParallelismConfig();
-        WorldShaderAssembler.CompiledDimensionShader terrainShader =
-                WorldShaderAssembler.assembleChunkTerrainShader(settings, randomState, biomeSource, true, false, cfg);
-        ByteBuffer terrainSpirv = GlslToSpirvCompiler.compileComputeShader(
-                terrainShader.glslSource(), "test_chunk_terrain.comp");
-        int tOctCount = Math.max(1, terrainShader.noiseTable().getOctaveCount());
-        int tHeaderInts = terrainShader.paramsHeaderInts();
-
-        try (VulkanComputePipeline terrainPipe = new VulkanComputePipeline(
-                vulkan, terrainSpirv,
-                terrainShader.noiseTable().buildPermTableArray(),
-                terrainShader.biomes().rTreeBufferData(),
-                terrainShader.materials().clayBandBlockIds(),
-                2, 16, VulkanComputePipeline.WORKGROUP_SIZE,
-                terrainShader.maxBatchTiles(), 1 + 2 * terrainShader.maxRunsPerColumn(),
-                terrainShader.paramsBufferInts()
-        )) {
-            int intsPerCol = terrainPipe.getIntsPerColumn();
-            int[] snapshot = new int[chunkCount * 16 * 16 * intsPerCol];
-            // Warmup + timed 36-chunk dispatch
-            terrainPipe.dispatchAndRead(16, chunkCount, p -> {
-                p.put(0, 16);
-                p.put(1, chunkCount);
-                p.put(2, tOctCount);
-                p.put(3, 0);
-                for (int i = 0; i < chunkCount; i++) {
-                    int ox = (i % 6) * 16;
-                    int oz = (i / 6) * 16;
-                    p.put(4 + i * 4, ox);
-                    p.put(4 + i * 4 + 1, oz);
-                    p.put(4 + i * 4 + 2, 1);
-                    p.put(4 + i * 4 + 3, 0);
-                    terrainShader.noiseTable().writeOctavePhases(p, tHeaderInts + i * tOctCount * 4, ox, oz);
-                }
-            }, out -> {});
-
-            long gpuNanos = terrainPipe.dispatchAndRead(16, chunkCount, p -> {
-                p.put(0, 16);
-                p.put(1, chunkCount);
-                p.put(2, tOctCount);
-                p.put(3, 0);
-                for (int i = 0; i < chunkCount; i++) {
-                    int ox = (i % 6) * 16;
-                    int oz = (i / 6) * 16;
-                    p.put(4 + i * 4, ox);
-                    p.put(4 + i * 4 + 1, oz);
-                    p.put(4 + i * 4 + 2, 1);
-                    p.put(4 + i * 4 + 3, 0);
-                    terrainShader.noiseTable().writeOctavePhases(p, tHeaderInts + i * tOctCount * 4, ox, oz);
-                }
-            }, out -> out.get(0, snapshot, 0, snapshot.length));
-
-            List<BlockState> palette = terrainShader.materials().blockPalette();
-            int height = terrainShader.height();
-            for (int c = 0; c < chunkCount * 256; c++) {
-                int base = c * intsPerCol;
-                int rc = snapshot[base];
-                assertTrue(rc >= 1 && rc <= terrainShader.maxRunsPerColumn());
-                int expectedTop = height;
-                for (int r = 0; r < rc; r++) {
-                    int w0 = snapshot[base + 1 + r * 2];
-                    int w1 = snapshot[base + 2 + r * 2];
-                    int botRel = w0 & 0xFFF;
-                    int topRel = (w0 >>> 12) & 0xFFF;
-                    int blockId = w1 & 0xFFFF;
-                    assertEquals(expectedTop, topRel);
-                    assertTrue(topRel > botRel);
-                    expectedTop = botRel;
-                    BlockState bs = palette.get(blockId);
-                    assertFalse(bs.is(Blocks.SNOW), "StepTerrain must not emit SnowAndFreezeFeature snow layers");
-                    assertFalse(bs.is(Blocks.OAK_LEAVES), "StepTerrain must not emit fake trees");
-                }
-                assertEquals(0, expectedTop);
-            }
-            System.out.printf(Locale.ROOT,
-                    "GPU StepTerrain (36 chunks, STEP_Y=2): GPU=%.2f ms (%,.0f chunks/s raw GPU)%n",
-                    gpuNanos / 1_000_000.0, chunkCount / (gpuNanos / 1_000_000_000.0));
-        } finally {
-            MemoryUtil.memFree(terrainSpirv);
-        }
-    }
-
-    @Test
     void testOverworldSurfaceParityLightingAndTemperature() {
         var noiseSettingsLookup = lookup.lookupOrThrow(Registries.NOISE_SETTINGS);
         var noiseLookup = lookup.lookupOrThrow(Registries.NOISE);
@@ -322,12 +154,10 @@ public class VulkanLodGeneratorTest {
         BiomeSource biomeSource = MultiNoiseBiomeSource.createFromPreset(
                 biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
 
-        // Default v5 config: Fast 100%-GPU mode (parityMode=false, enableProceduralTrees=true, enableSnowAndIce=true)
+        // Default GPU config: 100%-GPU mode with 3D trees and snow/ice enabled
         DhParallelismConfig cfg = new DhParallelismConfig();
-        assertFalse(cfg.parityMode, "Default v5 config should use Fast 100%-GPU mode");
-        assertTrue(cfg.enableProceduralTrees, "Default Fast-GPU mode should generate 3D biome trees and icebergs");
-        assertTrue(cfg.enableSnowAndIce, "Default Fast-GPU mode should generate snow and ice");
-        cfg.computeSlots = 2;
+        assertTrue(cfg.enableProceduralTrees, "Default GPU mode should generate 3D biome trees and icebergs");
+        assertTrue(cfg.enableSnowAndIce, "Default GPU mode should generate snow and ice");
 
         WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
                 settings, randomState, biomeSource, true, false, cfg);
@@ -338,7 +168,9 @@ public class VulkanLodGeneratorTest {
                 compiled.noiseTable().buildPermTableArray(),
                 compiled.biomes().rTreeBufferData(),
                 compiled.materials().clayBandBlockIds(),
-                cfg.computeSlots, 64, 1, cfg.maxRunsPerColumn, compiled.paramsBufferInts()
+                compiled.structureAtlasData(),
+                compiled.maxStructurePieceInts(),
+                2, 64, 1, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
         )) {
             int intsPerCol = pipeline.getIntsPerColumn();
             int height = compiled.height();
@@ -407,9 +239,14 @@ public class VulkanLodGeneratorTest {
                             assertEquals(15, skyLight, "Exposed canopy must have skyLight=15");
                             continue;
                         }
-                        if (!seenFirstGround && (name.contains("_log") || name.contains("mushroom_stem"))) {
-                            trunkRuns++;
+                        if (!seenFirstGround && (name.contains("_log") || name.contains("mushroom_stem") || bs.is(Blocks.VINE))) {
+                            if (!bs.is(Blocks.VINE)) {
+                                trunkRuns++;
+                            }
                             seenCanopy = true;
+                            continue;
+                        }
+                        if (!seenFirstGround && bs.is(Blocks.LILY_PAD)) {
                             continue;
                         }
                         if (!seenFirstGround && (bs.is(Blocks.PACKED_ICE) || bs.is(Blocks.BLUE_ICE) || bs.is(Blocks.SNOW_BLOCK))
@@ -424,7 +261,7 @@ public class VulkanLodGeneratorTest {
                         }
                         if (bs.is(Blocks.WATER)) {
                             if (!seenFirstGround) {
-                                if (!seenIceberg && !seenWater) {
+                                if (!seenIceberg && !seenWater && !seenCanopy) {
                                     assertTrue(skyLight >= 14);
                                 }
                                 seenWater = true;
@@ -498,58 +335,6 @@ public class VulkanLodGeneratorTest {
     }
 
     @Test
-    void testUndergroundFeatureFilterAudit() {
-        var biomePresetLookup = lookup.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
-        BiomeSource biomeSource = MultiNoiseBiomeSource.createFromPreset(
-                biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
-
-        int totalFeatures = 0;
-        int skippedFeatures = 0;
-        int biomeCount = 0;
-        int surfaceFeaturesKept = 0;
-
-        for (Holder<Biome> biomeHolder : biomeSource.possibleBiomes()) {
-            biomeCount++;
-            var stepLists = biomeHolder.value().getGenerationSettings().features();
-            for (var holderSet : stepLists) {
-                for (Holder<PlacedFeature> pf : holderSet) {
-                    Feature f = pf.value().feature().value();
-                    totalFeatures++;
-                    boolean skip = (f instanceof AbstractOreFeature
-                            || f instanceof MonsterRoomFeature
-                            || f instanceof GeodeFeature
-                            || f instanceof FossilFeature
-                            || f instanceof LargeSpeleothemFeature
-                            || f instanceof SpeleothemClusterFeature
-                            || f instanceof SpeleothemFeature
-                            || f instanceof SculkPatchFeature
-                            || f instanceof MultifaceGrowthFeature
-                            || f instanceof RootSystemFeature
-                            || f instanceof UnderwaterMagmaFeature
-                            || f instanceof SpringFeature);
-                    if (skip) {
-                        skippedFeatures++;
-                        assertFalse(f instanceof TreeFeature || f instanceof IcebergFeature
-                                || f instanceof SnowAndFreezeFeature || f instanceof LakeFeature
-                                || f instanceof DiskFeature || f instanceof BambooFeature
-                                || f instanceof AbstractHugeMushroomFeature,
-                                "Must never skip visible surface feature: " + f.getClass().getSimpleName());
-                    } else {
-                        surfaceFeaturesKept++;
-                    }
-                }
-            }
-        }
-        double pctSkipped = 100.0 * skippedFeatures / Math.max(1, totalFeatures);
-        System.out.printf(Locale.ROOT,
-                "Overworld LOD feature filter audit (%d biomes): skipping %d/%d buried underground placed features (%.1f%%), keeping %d surface features (avg %.1f skipped & %.1f kept per biome)%n",
-                biomeCount, skippedFeatures, totalFeatures, pctSkipped, surfaceFeaturesKept,
-                (double) skippedFeatures / biomeCount, (double) surfaceFeaturesKept / biomeCount);
-        assertTrue(pctSkipped > 40.0, "Expected >40% of Overworld biome features to be invisible buried underground features, got " + pctSkipped);
-        assertTrue(surfaceFeaturesKept > 500);
-    }
-
-    @Test
     void testNetherCompilationAndInvariants() {
         var noiseSettingsLookup = lookup.lookupOrThrow(Registries.NOISE_SETTINGS);
         var noiseLookup = lookup.lookupOrThrow(Registries.NOISE);
@@ -561,8 +346,6 @@ public class VulkanLodGeneratorTest {
                 biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.NETHER));
 
         DhParallelismConfig cfg = new DhParallelismConfig();
-        cfg.verticalSampleStep = 2;
-        cfg.computeSlots = 1;
 
         WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
                 settings, randomState, biomeSource, false, true, cfg);
@@ -577,7 +360,9 @@ public class VulkanLodGeneratorTest {
                 compiled.noiseTable().buildPermTableArray(),
                 compiled.biomes().rTreeBufferData(),
                 compiled.materials().clayBandBlockIds(),
-                1, 64, 1, cfg.maxRunsPerColumn, compiled.paramsBufferInts()
+                compiled.structureAtlasData(),
+                compiled.maxStructurePieceInts(),
+                1, 64, 1, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
         )) {
             verifyDimensionOutput("nether", pipeline, compiled, randomState, settings, 0, 0, 1, 64, false);
         } finally {
@@ -596,8 +381,6 @@ public class VulkanLodGeneratorTest {
         BiomeSource biomeSource = TheEndBiomeSource.create(biomeLookup);
 
         DhParallelismConfig cfg = new DhParallelismConfig();
-        cfg.verticalSampleStep = 2;
-        cfg.computeSlots = 1;
 
         WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
                 settings, randomState, biomeSource, false, false, cfg);
@@ -607,18 +390,121 @@ public class VulkanLodGeneratorTest {
                 spirv.remaining(), compiled.noiseTable().getOctaveCount(),
                 compiled.biomes().biomePalette().size(), compiled.materials().blockPalette().size());
 
+        var endCities = compiled.endCities();
+        assertNotNull(endCities, "End LOD shader must compile EndCityStructureCompiler atlas");
+        assertTrue(compiled.materials().deterministicFeatures().hasChorus(),
+                "End LOD shader must compile deterministic ChorusPlantFeature");
+
         try (VulkanComputePipeline pipeline = new VulkanComputePipeline(
                 vulkan, spirv,
                 compiled.noiseTable().buildPermTableArray(),
                 compiled.biomes().rTreeBufferData(),
                 compiled.materials().clayBandBlockIds(),
-                1, 64, 1, cfg.maxRunsPerColumn, compiled.paramsBufferInts()
+                endCities.atlasData(),
+                endCities.maxDispatchPieceInts(),
+                1, 64, 1, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
         )) {
             verifyDimensionOutput("end_main_island", pipeline, compiled, randomState, settings, -32, -32, 1, 64, false);
             verifyDimensionOutput("end_outer", pipeline, compiled, randomState, settings, 1200, 1200, 4, 64, false);
+            // Verify strict CPU-vs-GPU End terrain & biome parity across main island rim, all 4 quadrants, and Detail 0..3
+            verifyEndTerrainVsCpu("end_main_rim_d0", pipeline, compiled, randomState, settings, biomeSource, -80, -80, 1);
+            verifyEndTerrainVsCpu("end_outer_pp_d0", pipeline, compiled, randomState, settings, biomeSource, 1200, 1200, 1);
+            verifyEndTerrainVsCpu("end_outer_np_d0", pipeline, compiled, randomState, settings, biomeSource, -2048, 1536, 1);
+            verifyEndTerrainVsCpu("end_outer_nn_d0", pipeline, compiled, randomState, settings, biomeSource, -2560, -2560, 1);
+            verifyEndTerrainVsCpu("end_outer_pn_far_d0", pipeline, compiled, randomState, settings, biomeSource, 20000, -15000, 1);
+            verifyEndTerrainVsCpu("end_outer_np_d1", pipeline, compiled, randomState, settings, biomeSource, -2048, 1536, 2);
+            verifyEndTerrainVsCpu("end_outer_np_d2", pipeline, compiled, randomState, settings, biomeSource, -2048, 1536, 4);
+            verifyEndTerrainVsCpu("end_outer_np_d3", pipeline, compiled, randomState, settings, biomeSource, -2048, 1536, 8);
         } finally {
             MemoryUtil.memFree(spirv);
         }
+    }
+
+    private void verifyEndTerrainVsCpu(
+            String label,
+            VulkanComputePipeline pipeline,
+            WorldShaderAssembler.CompiledDimensionShader compiled,
+            RandomState randomState,
+            NoiseGeneratorSettings settings,
+            BiomeSource biomeSource,
+            int ox,
+            int oz,
+            int blockStep
+    ) {
+        int intsPerCol = pipeline.getIntsPerColumn();
+        List<BlockState> blockPalette = compiled.materials().blockPalette();
+        List<Holder<Biome>> biomePalette = compiled.biomes().biomePalette();
+        int[] snap = new int[64 * 64 * intsPerCol];
+        // Disable trees/chorus/end cities (featureFlags = 1) to test raw End terrain shape & biomes
+        pipeline.dispatchAndRead(
+                64, 1,
+                (p, piecesBuf) -> {
+                    writeParams(p, piecesBuf, compiled, ox, oz, blockStep, 64, 1, 1);
+                    p.put(3, 1); // bit 0 set, trees/chorus/cities bits cleared
+                },
+                out -> out.get(0, snap, 0, snap.length)
+        );
+
+        var cpuGen = new net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator(biomeSource, Holder.direct(settings));
+        var heightAcc = net.minecraft.world.level.LevelHeightAccessor.create(settings.noiseSettings().minY(), settings.noiseSettings().height());
+        var cpuBiomes = biomeSource.createUncachedResolver(randomState);
+
+        int samples = 0;
+        int solidAgree = 0;
+        int biomeAgree = 0;
+        long totalAbsErr = 0;
+        int maxErr = 0;
+        int heightSamples = 0;
+
+        for (int rz = 0; rz < 64; rz += 4) {
+            for (int rx = 0; rx < 64; rx += 4) {
+                int wx = ox + rx * blockStep;
+                int wz = oz + rz * blockStep;
+                int base = (rz * 64 + rx) * intsPerCol;
+                int rc = snap[base];
+                int gpuTop = -1;
+                int gpuBiomeId = 0;
+                for (int r = 0; r < rc; r++) {
+                    int w0 = snap[base + 1 + r * 2];
+                    int w1 = snap[base + 2 + r * 2];
+                    int top = (w0 >>> 12) & 0xFFF;
+                    int blkId = w1 & 0xFFFF;
+                    gpuBiomeId = (w1 >>> 16) & 0xFFFF;
+                    if (!blockPalette.get(blkId).isAir() && top - 1 > gpuTop) {
+                        gpuTop = top - 1;
+                    }
+                }
+                int cpuTop = cpuGen.getFirstOccupiedHeight(
+                        wx, wz, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE_WG, heightAcc, randomState);
+                if (cpuTop < 0) cpuTop = -1;
+
+                var cpuB = cpuBiomes.getNoiseBiome(QuartPos.fromBlock(wx), 15, QuartPos.fromBlock(wz));
+                var gpuB = biomePalette.get(gpuBiomeId);
+                samples++;
+                boolean gpuSolid = gpuTop >= 0;
+                boolean cpuSolid = cpuTop >= 0;
+                if (gpuSolid == cpuSolid) solidAgree++;
+                if (gpuB.equals(cpuB)) biomeAgree++;
+                if (gpuSolid && cpuSolid) {
+                    int err = Math.abs(gpuTop - cpuTop);
+                    totalAbsErr += err;
+                    maxErr = Math.max(maxErr, err);
+                    heightSamples++;
+                }
+            }
+        }
+        double solidPct = 100.0 * solidAgree / samples;
+        double biomePct = 100.0 * biomeAgree / samples;
+        double meanErr = heightSamples > 0 ? (double) totalAbsErr / heightSamples : 0.0;
+        System.out.printf(Locale.ROOT,
+                "[%s] End CPU-vs-GPU (step=%d): solidAgree=%d/%d (%.1f%%), biomeAgree=%d/%d (%.1f%%), meanErr=%.2f, maxErr=%d (n=%d)%n",
+                label, blockStep, solidAgree, samples, solidPct,
+                biomeAgree, samples, biomePct,
+                meanErr, maxErr, heightSamples);
+
+        assertEquals(samples, biomeAgree, label + ": End biome mismatch against vanilla TheEndBiomeSource");
+        assertTrue(solidPct >= 97.5, label + ": End solid/void agreement too low: " + solidPct + "%");
+        assertTrue(meanErr <= 1.2, label + ": End mean height error too high: " + meanErr);
     }
 
     @Test
@@ -633,8 +519,6 @@ public class VulkanLodGeneratorTest {
                 biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
 
         DhParallelismConfig cfg = new DhParallelismConfig();
-        cfg.verticalSampleStep = 4; // Default production config
-        cfg.computeSlots = 8;
 
         WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
                 settings, randomState, biomeSource, true, false, cfg);
@@ -645,7 +529,9 @@ public class VulkanLodGeneratorTest {
                 compiled.noiseTable().buildPermTableArray(),
                 compiled.biomes().rTreeBufferData(),
                 compiled.materials().clayBandBlockIds(),
-                cfg.computeSlots, 64, 16, cfg.maxRunsPerColumn, compiled.paramsBufferInts()
+                compiled.structureAtlasData(),
+                compiled.maxStructurePieceInts(),
+                DhParallelismConfig.COMPUTE_SLOTS, 64, 16, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
         )) {
             // 1. Batched GPU throughput across detail levels 0..4
             System.out.println("\n=== GPU Batched Throughput (16 sections/dispatch, 64x64 cols/section) ===");
@@ -749,23 +635,45 @@ public class VulkanLodGeneratorTest {
             WorldShaderAssembler.CompiledDimensionShader compiled,
             int ox, int oz, int step, int width, int tilesPerRow, int tileCount
     ) {
+        writeParams(params, null, compiled, ox, oz, step, width, tilesPerRow, tileCount);
+    }
+
+    private void writeParams(
+            IntBuffer params,
+            IntBuffer pieces,
+            WorldShaderAssembler.CompiledDimensionShader compiled,
+            int ox, int oz, int step, int width, int tilesPerRow, int tileCount
+    ) {
         int octCount = Math.max(1, compiled.noiseTable().getOctaveCount());
         params.put(0, width);
         params.put(1, tileCount);
         params.put(2, octCount);
         params.put(3, 0);
+
+        int[] oxArr = new int[tileCount];
+        int[] ozArr = new int[tileCount];
+        int[] stepArr = new int[tileCount];
         for (int t = 0; t < tileCount; t++) {
             int tx = t % tilesPerRow;
             int tz = t / tilesPerRow;
-            int tileOx = ox + tx * width * step;
-            int tileOz = oz + tz * width * step;
+            oxArr[t] = ox + tx * width * step;
+            ozArr[t] = oz + tz * width * step;
+            stepArr[t] = step;
+        }
+        int[] tileMetaW = new int[tileCount];
+        if (compiled.landmarks() != null && pieces != null) {
+            compiled.landmarks().writeBatchPieces(
+                    pieces, oxArr, ozArr, stepArr, width, tileCount,
+                    com.dhparallelism.compiler.LandmarkStructureCompiler.MASK_ALL, tileMetaW);
+        }
+        for (int t = 0; t < tileCount; t++) {
             int metaBase = 4 + t * 4;
-            params.put(metaBase, tileOx);
-            params.put(metaBase + 1, tileOz);
+            params.put(metaBase, oxArr[t]);
+            params.put(metaBase + 1, ozArr[t]);
             params.put(metaBase + 2, step);
-            params.put(metaBase + 3, 0);
+            params.put(metaBase + 3, tileMetaW[t]);
             int phaseOffset = WorldShaderAssembler.PARAMS_HEADER_INTS + t * octCount * 4;
-            compiled.noiseTable().writeOctavePhases(params, phaseOffset, tileOx, tileOz);
+            compiled.noiseTable().writeOctavePhases(params, phaseOffset, oxArr[t], ozArr[t]);
         }
     }
 
@@ -790,7 +698,7 @@ public class VulkanLodGeneratorTest {
         int[] snapshot = new int[width * width * intsPerCol];
         long gpuNanos = pipeline.dispatchAndRead(
                 width, 1,
-                p -> writeParams(p, compiled, originX, originZ, step, width, 1, 1),
+                (p, pieces) -> writeParams(p, pieces, compiled, originX, originZ, step, width, 1, 1),
                 out -> out.get(0, snapshot, 0, snapshot.length)
         );
 
@@ -961,7 +869,6 @@ public class VulkanLodGeneratorTest {
                 biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
 
         DhParallelismConfig cfg = new DhParallelismConfig();
-        cfg.computeSlots = 4;
 
         WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
                 settings, randomState, biomeSource, true, false, cfg);
@@ -974,7 +881,9 @@ public class VulkanLodGeneratorTest {
                     compiled.noiseTable().buildPermTableArray(),
                     compiled.biomes().rTreeBufferData(),
                     compiled.materials().clayBandBlockIds(),
-                    cfg.computeSlots, 64, 1, cfg.maxRunsPerColumn, compiled.paramsBufferInts()
+                    compiled.structureAtlasData(),
+                    compiled.maxStructurePieceInts(),
+                    4, 64, 1, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
             )) {
                 int intsPerCol = pipe.getIntsPerColumn();
                 int[] snapOn = new int[64 * 64 * intsPerCol];
@@ -1024,7 +933,9 @@ public class VulkanLodGeneratorTest {
                         compiled.noiseTable().buildPermTableArray(),
                         compiled.biomes().rTreeBufferData(),
                         compiled.materials().clayBandBlockIds(),
-                        4, 64, 1, cfg.maxRunsPerColumn, compiled.paramsBufferInts()
+                        compiled.structureAtlasData(),
+                        compiled.maxStructurePieceInts(),
+                        4, 64, 1, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
                 );
                 int intsPerCol = pipe.getIntsPerColumn();
                 ExecutorService workers = Executors.newFixedThreadPool(8);
@@ -1090,10 +1001,49 @@ public class VulkanLodGeneratorTest {
         assertTrue(SeedVerifier.matchesBiomeZoomSeed(TEST_SEED, actualZoom));
         assertFalse(SeedVerifier.matchesBiomeZoomSeed(TEST_SEED + 1L, actualZoom));
 
-        // 3. Vanilla client-side worldgen builder for Overworld, Nether, End
-        assertTrue(SeedVerifier.buildVanillaWorldgen(Level.OVERWORLD, TEST_SEED).isPresent());
+        // 3. Vanilla client-side worldgen builder for Overworld, Nether, End + client-synced heightmap/biome contract
+        var owWorldgen = SeedVerifier.buildVanillaWorldgen(Level.OVERWORLD, TEST_SEED).orElseThrow();
         assertTrue(SeedVerifier.buildVanillaWorldgen(Level.NETHER, TEST_SEED).isPresent());
         assertTrue(SeedVerifier.buildVanillaWorldgen(Level.END, TEST_SEED).isPresent());
+        assertTrue(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES.sendToClient(),
+                "SeedVerifier must use a client-synced heightmap");
+        assertFalse(net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR.sendToClient(),
+                "OCEAN_FLOOR is not sent to multiplayer clients and must not be relied on");
+
+        // Verify ChunkAccess.getBiome(wx, wy, wz) takes BLOCK coordinates matching NoiseBiomeResolver(qx, qy, qz)
+        var verifierResolver = owWorldgen.biomeSource().createUncachedResolver(owWorldgen.randomState());
+        var biomeReg = new net.minecraft.core.MappedRegistry<>(Registries.BIOME, com.mojang.serialization.Lifecycle.stable());
+        lookup.lookupOrThrow(Registries.BIOME).listElements().forEach(h ->
+                net.minecraft.core.Registry.register(biomeReg, h.key(), h.value()));
+        biomeReg.freeze();
+        var containerFactory = net.minecraft.world.level.chunk.PalettedContainerFactory.create(biomeReg);
+        var sampleChunk = new net.minecraft.world.level.chunk.ProtoChunk(
+                new net.minecraft.world.level.ChunkPos(7, -11),
+                net.minecraft.world.level.chunk.UpgradeData.EMPTY,
+                new net.minecraft.world.level.LevelHeightAccessor() {
+                    @Override public int getHeight() { return 384; }
+                    @Override public int getMinY() { return -64; }
+                },
+                containerFactory,
+                null
+        );
+        sampleChunk.fillBiomes((bx, by, bz) -> biomeReg.getOrThrow(
+                verifierResolver.getNoiseBiome(
+                        QuartPos.fromBlock(bx), QuartPos.fromBlock(by), QuartPos.fromBlock(bz)
+                ).unwrapKey().orElseThrow()));
+        sampleChunk.setPersistedStatus(net.minecraft.world.level.chunk.status.ChunkStatus.FULL);
+        for (int wy : new int[]{-40, 32, 72, 128}) {
+            for (int l : new int[]{6, 10}) {
+                int wx = (7 << 4) + l;
+                int wz = (-11 << 4) + l;
+                var actualKey = sampleChunk.getBiome(wx, wy, wz).unwrapKey().orElseThrow().identifier();
+                var expectedKey = verifierResolver.getNoiseBiome(
+                        QuartPos.fromBlock(wx), QuartPos.fromBlock(wy), QuartPos.fromBlock(wz)
+                ).unwrapKey().orElseThrow().identifier();
+                assertEquals(expectedKey, actualKey,
+                        "ChunkAccess.getBiome(wx, wy, wz) must match NoiseBiomeResolver(qx, qy, qz) at (" + wx + "," + wy + "," + wz + ")");
+            }
+        }
 
         // 4. Persistent per-server seed store round-trip
         java.nio.file.Path tmpFile = java.nio.file.Files.createTempFile("dhp-seeds-test-", ".json");
@@ -1109,116 +1059,16 @@ public class VulkanLodGeneratorTest {
             java.nio.file.Files.deleteIfExists(tmpFile);
         }
 
-        // 5. Lookahead buffer policy, high-RD warning cutoff, throttle presets & CPU backpressure defaults
+        // 5. Throttle presets & detail-0 radius defaults
         DhParallelismConfig cfg = new DhParallelismConfig();
-        assertEquals(32, cfg.lookaheadBufferChunks);
-        assertEquals(512, cfg.highRenderDistanceWarningThreshold);
-        assertFalse(cfg.forceDetail0Everywhere);
         assertEquals(16, cfg.lazyDetail0RadiusChunks);
         assertEquals("BALANCED", cfg.gpuThrottleMode);
-        assertTrue(cfg.dhCpuBackpressure);
         assertTrue(cfg.isGpuThrottled());
-        assertEquals(32, ClientMultiplayerLodManager.computeEffectiveLookahead(256, cfg));
-        assertEquals(32, ClientMultiplayerLodManager.computeEffectiveLookahead(512, cfg));
-        assertEquals(0, ClientMultiplayerLodManager.computeEffectiveLookahead(513, cfg));
         cfg.gpuThrottleMode = "UNLIMITED";
         assertFalse(cfg.isGpuThrottled());
-        assertEquals(Integer.MAX_VALUE, cfg.getDhCpuBacklogLimit());
-        assertEquals(48, cfg.getMaxInFlightDhTasks());
         cfg.gpuThrottleMode = "SMOOTH";
         assertEquals(30, cfg.getThrottleDutyCyclePercent());
         assertEquals(4, cfg.getThrottleMaxBatchTiles());
-        assertEquals(64, cfg.getDhCpuBacklogLimit());
-
-        // 6. Partially-filled section hole detection & preexisting LIGHT column preservation
-        int colCount = com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2.WIDTH
-                * com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2.WIDTH;
-        byte lightStep = com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep.LIGHT.value;
-        byte featStep = com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep.FEATURES.value;
-        byte emptyStep = com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep.EMPTY.value;
-        byte downStep = com.seibel.distanthorizons.api.enums.worldGeneration.EDhApiWorldGenerationStep.DOWN_SAMPLED.value;
-
-        var partialSteps = new it.unimi.dsi.fastutil.bytes.ByteArrayList(colCount);
-        for (int i = 0; i < colCount; i++) {
-            if (i < 256) {
-                partialSteps.add(lightStep);       // 1 preexisting real visited chunk (16x16)
-            } else if (i < 512) {
-                partialSteps.add(downStep);        // coarse downsampled placeholder
-            } else {
-                partialSteps.add(emptyStep);       // unvisited holes touching the real chunk
-            }
-        }
-        assertTrue(ClientMultiplayerLodManager.hasUnpopulatedColumns(partialSteps),
-                "Section with EMPTY/DOWN_SAMPLED columns alongside LIGHT must be flagged for hole repair");
-
-        long testPos = com.seibel.distanthorizons.core.pos.DhSectionPos.encode((byte) 6, 0, 0);
-        try (var generated = com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2.createEmpty(testPos)) {
-            for (int i = 0; i < colCount; i++) {
-                generated.columnGenerationSteps.set(i, featStep);
-                generated.dataPoints[i].add(FullDataPointUtil.encode(1, 64, 0, (byte) 15, (byte) 0));
-            }
-            byte[] existingMask = new byte[colCount];
-            partialSteps.getElements(0, existingMask, 0, colCount);
-            ClientMultiplayerLodManager.maskAlreadyPopulatedColumns(generated, existingMask);
-
-            // Preexisting LIGHT columns must be masked to EMPTY (so DH skips them on merge),
-            // while DOWN_SAMPLED and EMPTY holes remain FEATURES so DH fills them!
-            for (int i = 0; i < 256; i++) {
-                assertEquals(emptyStep, generated.columnGenerationSteps.getByte(i),
-                        "Preexisting LIGHT column must be masked out to protect real visited chunks");
-                assertTrue(generated.dataPoints[i].isEmpty());
-            }
-            for (int i = 256; i < colCount; i++) {
-                assertEquals(featStep, generated.columnGenerationSteps.getByte(i),
-                        "Unpopulated hole column must keep FEATURES step to fill the hole");
-                assertEquals(1, generated.dataPoints[i].size());
-            }
-        }
-
-        // Complete section (all columns >= FEATURES) must be skipped immediately
-        var fullSteps = new it.unimi.dsi.fastutil.bytes.ByteArrayList(colCount);
-        for (int i = 0; i < colCount; i++) {
-            fullSteps.add(i < 256 ? lightStep : featStep);
-        }
-        assertFalse(ClientMultiplayerLodManager.hasUnpopulatedColumns(fullSteps),
-                "Section with all columns >= FEATURES must be treated as complete");
-
-        // 7. Real Distant Horizons SQLite repo persistence across restart/rejoin
-        java.nio.file.Path tmpDb = java.nio.file.Files.createTempFile("dhp-sqlite-test-", ".sqlite");
-        java.nio.file.Files.deleteIfExists(tmpDb);
-        long secPos = com.seibel.distanthorizons.core.pos.DhSectionPos.encode((byte) 10, -3, 5); // dataDetail=4
-        try {
-            try (var repo = new com.seibel.distanthorizons.core.sql.repo.FullDataSourceV2Repo(
-                    "jdbc:dh_sqlite", tmpDb.toFile());
-                 var ds = com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSourceV2.createEmpty(secPos)) {
-                for (int i = 0; i < colCount; i++) {
-                    ds.columnGenerationSteps.set(i, featStep);
-                    ds.dataPoints[i].add(FullDataPointUtil.encode(0, 64, 0, (byte) 15, (byte) 0));
-                }
-                ds.isEmpty = false;
-                try (var dto = com.seibel.distanthorizons.core.sql.dto.FullDataSourceV2DTO.CreateFromDataSource(
-                        ds, com.seibel.distanthorizons.api.enums.config.EDhApiDataCompressionMode.LZMA2)) {
-                    repo.save(dto);
-                }
-            }
-
-            // Reopen DB from disk (simulating Minecraft restart + server rejoin)
-            try (var reopened = new com.seibel.distanthorizons.core.sql.repo.FullDataSourceV2Repo(
-                    "jdbc:dh_sqlite", tmpDb.toFile())) {
-                var tsMap = reopened.getTimestampsForRange((byte) 10, -10, -10, 11, 11);
-                assertTrue(tsMap.containsKey(secPos), "getTimestampsForRange must find saved section after restart");
-
-                var readSteps = new it.unimi.dsi.fastutil.bytes.ByteArrayList(colCount);
-                reopened.getColumnGenerationStepForPos(secPos, readSteps);
-                assertEquals(colCount, readSteps.size(), "getColumnGenerationStepForPos must return 4096 bytes");
-                assertFalse(ClientMultiplayerLodManager.hasUnpopulatedColumns(readSteps),
-                        "Saved FEATURES section must be recognized as 100% complete after restart/rejoin");
-            }
-        } finally {
-            java.nio.file.Files.deleteIfExists(tmpDb);
-            java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(tmpDb.toString() + "-wal"));
-            java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(tmpDb.toString() + "-shm"));
-        }
     }
 
     @Test
@@ -1243,6 +1093,8 @@ public class VulkanLodGeneratorTest {
                 compiled.noiseTable().buildPermTableArray(),
                 compiled.biomes().rTreeBufferData(),
                 compiled.materials().clayBandBlockIds(),
+                compiled.structureAtlasData(),
+                compiled.maxStructurePieceInts(),
                 2, 64, WorldShaderAssembler.MAX_BATCH_TILES,
                 compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
         )) {
@@ -1434,26 +1286,715 @@ public class VulkanLodGeneratorTest {
     }
 
     @Test
-    void testConfigV7MigrationAndHudDefault() {
+    void testConfigHudDefaultAndMigration() {
         DhParallelismConfig fresh = new DhParallelismConfig();
-        assertEquals("HUD", fresh.progressDisplayMode, "Fresh config must default to HUD card");
+        assertTrue(fresh.showProgressHud, "Fresh config must default showProgressHud to true");
         assertTrue(fresh.enableSurfaceFoliage, "Fresh config must default enableSurfaceFoliage to true");
 
-        DhParallelismConfig v6Actionbar = new DhParallelismConfig();
-        v6Actionbar.configVersion = 6;
-        v6Actionbar.progressDisplayMode = "ACTIONBAR";
-        v6Actionbar.enableSurfaceFoliage = false;
-        assertTrue(v6Actionbar.migrate());
-        v6Actionbar.clamp();
-        assertEquals(DhParallelismConfig.CURRENT_CONFIG_VERSION, v6Actionbar.configVersion);
-        assertEquals("HUD", v6Actionbar.progressDisplayMode, "v6 default ACTIONBAR should migrate to HUD card");
-        assertTrue(v6Actionbar.enableSurfaceFoliage);
+        DhParallelismConfig v6 = new DhParallelismConfig();
+        v6.configVersion = 6;
+        v6.showProgressHud = false;
+        v6.enableSurfaceFoliage = false;
+        assertTrue(v6.migrate());
+        v6.clamp();
+        assertEquals(DhParallelismConfig.CURRENT_CONFIG_VERSION, v6.configVersion);
+        assertTrue(v6.showProgressHud);
+        assertTrue(v6.enableSurfaceFoliage);
+    }
 
-        DhParallelismConfig v6Chat = new DhParallelismConfig();
-        v6Chat.configVersion = 6;
-        v6Chat.progressDisplayMode = "CHAT";
-        assertTrue(v6Chat.migrate());
-        v6Chat.clamp();
-        assertEquals("CHAT", v6Chat.progressDisplayMode, "Explicit CHAT preference must be preserved");
+    @Test
+    void testEndCitiesOnGpuExactVoxelsAndMips() {
+        var noiseSettingsLookup = lookup.lookupOrThrow(Registries.NOISE_SETTINGS);
+        var noiseLookup = lookup.lookupOrThrow(Registries.NOISE);
+        var biomeLookup = lookup.lookupOrThrow(Registries.BIOME);
+
+        NoiseGeneratorSettings settings = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.END).value();
+        RandomState randomState = RandomState.createForTesting(noiseLookup, TEST_SEED, settings);
+        BiomeSource biomeSource = TheEndBiomeSource.create(biomeLookup);
+
+        WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
+                settings, randomState, biomeSource, false, false,
+                1, DhParallelismConfig.MAX_RUNS_PER_COLUMN, WorldShaderAssembler.MAX_BATCH_TILES,
+                true, true, true, true, true, true, true, true, null, null, true, true);
+        var endCities = compiled.endCities();
+        assertNotNull(endCities, "End Cities must compile for The End");
+        assertEquals(256, compiled.height(), "End LOD shader height must be 256 so tall End Cities & Ships never clip");
+        assertTrue(compiled.maxRunsPerColumn() >= 48, "End LOD shader must bump maxRunsPerColumn for hollow multi-story cities");
+
+        // Find a real End City that includes BOTH a floating End Ship (templateId == 19) AND tall towers above Y=128
+        List<EndCityStructureCompiler.PlacedPiece> shipCity = null;
+        EndCityStructureCompiler.PlacedPiece shipPiece = null;
+        int maxCityY = 0;
+        for (int rz = 2; rz <= 20; rz++) {
+            for (int rx = 2; rx <= 20; rx++) {
+                List<EndCityStructureCompiler.PlacedPiece> pieces = endCities.getCityForRegion(rx, rz);
+                EndCityStructureCompiler.PlacedPiece candidateShip = null;
+                int cityTop = 0;
+                for (var p : pieces) {
+                    cityTop = Math.max(cityTop, p.boundingBox().maxY());
+                    if (p.templateId() == 19) {
+                        candidateShip = p;
+                    }
+                }
+                if (candidateShip != null && (shipCity == null || cityTop > maxCityY)) {
+                    shipCity = pieces;
+                    shipPiece = candidateShip;
+                    maxCityY = cityTop;
+                    if (maxCityY >= 135) {
+                        break;
+                    }
+                }
+            }
+            if (maxCityY >= 135) {
+                break;
+            }
+        }
+        assertNotNull(shipCity, "Should find a real vanilla End City with an End Ship for TEST_SEED");
+        assertNotNull(shipPiece, "City must contain a floating End Ship piece");
+        System.out.printf(Locale.ROOT,
+                "Found End City with %d pieces (maxY=%d); root=%s, ship=%s (bbox=%s)%n",
+                shipCity.size(), maxCityY, shipCity.get(0).origin(), shipPiece.origin(), shipPiece.boundingBox());
+
+        ByteBuffer spirv = GlslToSpirvCompiler.compileComputeShader(compiled.glslSource(), "test_end_cities.comp");
+        try (VulkanComputePipeline pipeline = new VulkanComputePipeline(
+                vulkan, spirv,
+                compiled.noiseTable().buildPermTableArray(),
+                compiled.biomes().rTreeBufferData(),
+                compiled.materials().clayBandBlockIds(),
+                endCities.atlasData(),
+                endCities.maxDispatchPieceInts(),
+                1, 64, 1, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
+        )) {
+            int intsPerCol = pipeline.getIntsPerColumn();
+            List<BlockState> blockPalette = compiled.materials().blockPalette();
+
+            // 1. Detail 0 exact voxel-for-voxel verification over BOTH the main tower AND the floating End Ship!
+            net.minecraft.core.BlockPos[] targets = {
+                    shipCity.get(0).origin(),
+                    new net.minecraft.core.BlockPos(
+                            (shipPiece.boundingBox().minX() + shipPiece.boundingBox().maxX()) / 2,
+                            shipPiece.origin().getY(),
+                            (shipPiece.boundingBox().minZ() + shipPiece.boundingBox().maxZ()) / 2
+                    )
+            };
+            String[] labels = {"end_city_tower_d0", "end_city_ship_d0"};
+
+            long totalPurpur = 0;
+            long totalEndRods = 0;
+            long totalObsidian = 0;
+            long totalAbove128 = 0;
+            long exactCheckedVoxels = 0;
+            long exactMatchedVoxels = 0;
+
+            for (int ti = 0; ti < targets.length; ti++) {
+                int ox = targets[ti].getX() - 32;
+                int oz = targets[ti].getZ() - 32;
+
+                // Validate strict DH RLE invariants first
+                verifyDimensionOutput(labels[ti], pipeline, compiled, randomState, settings, ox, oz, 1, 64, false);
+
+                // Read GPU output and verify every End City voxel directly against vanilla StructureTemplate placement!
+                int[] snap = new int[64 * 64 * intsPerCol];
+                pipeline.dispatchAndRead(
+                        64, 1,
+                        (p, piecesBuf) -> writeParams(p, piecesBuf, compiled, ox, oz, 1, 64, 1, 1),
+                        out -> out.get(0, snap, 0, snap.length)
+                );
+
+                // Build expected End City sparse block grid directly from StructureTemplate + StructureTemplate.transform
+                Map<Long, BlockState> expectedCityBlocks = new HashMap<>();
+                for (var piece : shipCity) {
+                    var bb = piece.boundingBox();
+                    if (bb.maxX() < ox || bb.minX() >= ox + 64 || bb.maxZ() < oz || bb.minZ() >= oz + 64) {
+                        continue;
+                    }
+                    var tpl = endCities.getTemplate(piece.templateId());
+                    java.lang.reflect.Field f = net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.class.getDeclaredField("palettes");
+                    f.setAccessible(true);
+                    @SuppressWarnings("unchecked")
+                    var palettes = (List<net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.Palette>) f.get(tpl);
+                    for (var info : palettes.get(0).blocks()) {
+                        BlockState st = info.state();
+                        if (st.is(Blocks.STRUCTURE_BLOCK)) continue;
+                        if (st.isAir() && !piece.overwrite()) continue;
+                        var worldPos = piece.origin().offset(
+                                net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.transform(
+                                        info.pos(), net.minecraft.world.level.block.Mirror.NONE, piece.rotation(), net.minecraft.core.BlockPos.ZERO));
+                        int wx = worldPos.getX();
+                        int wy = worldPos.getY();
+                        int wz = worldPos.getZ();
+                        if (wx < ox || wx >= ox + 64 || wz < oz || wz >= oz + 64 || wy < 0 || wy >= 256) continue;
+                        long key = (((long) (wx - ox)) << 16) | (((long) (wz - oz)) << 8) | (wy & 0xFFL);
+                        expectedCityBlocks.put(key, st.isAir() ? Blocks.AIR.defaultBlockState() : st.getBlock().defaultBlockState());
+                    }
+                }
+
+                // Unpack GPU columns and compare every expected End City voxel + verify END_ROD lighting!
+                for (int relZ = 0; relZ < 64; relZ++) {
+                    for (int relX = 0; relX < 64; relX++) {
+                        int base = (relZ * 64 + relX) * intsPerCol;
+                        int runCount = snap[base];
+                        BlockState[] colBlocks = new BlockState[256];
+                        int[] colBlkLight = new int[256];
+                        for (int r = 0; r < runCount; r++) {
+                            int w0 = snap[base + 1 + r * 2];
+                            int w1 = snap[base + 2 + r * 2];
+                            int bot = w0 & 0xFFF;
+                            int top = (w0 >>> 12) & 0xFFF;
+                            int blkL = (w0 >>> 28) & 0xF;
+                            int blkId = w1 & 0xFFFF;
+                            BlockState bs = blockPalette.get(blkId);
+                            for (int y = bot; y < top && y < 256; y++) {
+                                colBlocks[y] = bs;
+                                colBlkLight[y] = blkL;
+                                if (bs.is(Blocks.PURPUR_BLOCK) || bs.is(Blocks.PURPUR_PILLAR) || bs.is(Blocks.PURPUR_STAIRS)) {
+                                    totalPurpur++;
+                                } else if (bs.is(Blocks.END_ROD)) {
+                                    totalEndRods++;
+                                    assertEquals(14, blkL, "END_ROD must emit block light 14 on GPU");
+                                } else if (bs.is(Blocks.OBSIDIAN)) {
+                                    totalObsidian++;
+                                }
+                                if (y >= 128 && !bs.isAir()) {
+                                    totalAbove128++;
+                                }
+                            }
+                        }
+                        for (int y = 0; y < 256; y++) {
+                            long key = (((long) relX) << 16) | (((long) relZ) << 8) | (y & 0xFFL);
+                            BlockState exp = expectedCityBlocks.get(key);
+                            if (exp != null) {
+                                exactCheckedVoxels++;
+                                if (colBlocks[y] != null && colBlocks[y].is(exp.getBlock())) {
+                                    exactMatchedVoxels++;
+                                } else {
+                                    System.out.printf(Locale.ROOT,
+                                            "  Voxel diff at (%d,%d,%d): expected=%s, actual=%s%n",
+                                            ox + relX, y, oz + relZ, exp, colBlocks[y]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            double matchPct = 100.0 * exactMatchedVoxels / Math.max(1L, exactCheckedVoxels);
+            System.out.printf(Locale.ROOT,
+                    "End City GPU Detail-0 voxel parity: %d/%d (%.3f%%), purpur=%d, end_rods=%d, obsidian=%d, aboveY128=%d%n",
+                    exactMatchedVoxels, exactCheckedVoxels, matchPct, totalPurpur, totalEndRods, totalObsidian, totalAbove128);
+            assertTrue(exactCheckedVoxels > 5000, "Must test thousands of End City + Ship voxels");
+            assertEquals(exactCheckedVoxels, exactMatchedVoxels,
+                    "Detail-0 GPU End City + End Ship voxels must match vanilla StructureTemplate 100.00% block-for-block!");
+            assertTrue(totalPurpur > 500, "Must emit Purpur blocks in End City");
+            assertTrue(totalEndRods > 5, "Must emit End Rods with light 14 in End City");
+            assertTrue(totalObsidian > 10, "Must emit End Ship obsidian hull blocks");
+            if (maxCityY >= 128) {
+                assertTrue(totalAbove128 > 0, "Tall End City / Ship blocks above Y=128 must NOT be clipped!");
+            }
+
+            // 2. Coarse LOD mipmap verification (Detail 1=2x2, Detail 2=4x4, Detail 4=16x16)
+            for (int step : new int[]{2, 4, 16}) {
+                int ox = shipCity.get(0).origin().getX() - 32 * step;
+                int oz = shipCity.get(0).origin().getZ() - 32 * step;
+                verifyDimensionOutput("end_city_step" + step, pipeline, compiled, randomState, settings, ox, oz, step, 64, false);
+                int[] snap = new int[64 * 64 * intsPerCol];
+                pipeline.dispatchAndRead(
+                        64, 1,
+                        (p, piecesBuf) -> writeParams(p, piecesBuf, compiled, ox, oz, step, 64, 1, 1),
+                        out -> out.get(0, snap, 0, snap.length)
+                );
+                int cityCols = 0;
+                for (int i = 0; i < 64 * 64; i++) {
+                    int base = i * intsPerCol;
+                    int rc = snap[base];
+                    for (int r = 0; r < rc; r++) {
+                        BlockState bs = blockPalette.get(snap[base + 2 + r * 2] & 0xFFFF);
+                        if (bs.is(Blocks.PURPUR_BLOCK) || bs.is(Blocks.PURPUR_PILLAR) || bs.is(Blocks.END_STONE_BRICKS)) {
+                            cityCols++;
+                            break;
+                        }
+                    }
+                }
+                System.out.printf(Locale.ROOT, "End City coarse LOD step=%d: %d city columns visible%n", step, cityCols);
+                assertTrue(cityCols >= 4, "End City mipmap must remain clearly visible at coarse blockStep=" + step);
+            }
+        } catch (ReflectiveOperationException e) {
+            fail(e);
+        } finally {
+            MemoryUtil.memFree(spirv);
+        }
+    }
+
+    @Test
+    void testChorusFruitOnGpuBitExactParity() {
+        var noiseSettingsLookup = lookup.lookupOrThrow(Registries.NOISE_SETTINGS);
+        var noiseLookup = lookup.lookupOrThrow(Registries.NOISE);
+        var biomeLookup = lookup.lookupOrThrow(Registries.BIOME);
+
+        NoiseGeneratorSettings settings = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.END).value();
+        RandomState randomState = RandomState.createForTesting(noiseLookup, TEST_SEED, settings);
+        BiomeSource biomeSource = TheEndBiomeSource.create(biomeLookup);
+
+        WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
+                settings, randomState, biomeSource, false, false,
+                1, DhParallelismConfig.MAX_RUNS_PER_COLUMN, WorldShaderAssembler.MAX_BATCH_TILES,
+                true, true, true, true, true, true, true, true, null, null, true, true);
+        var det = compiled.materials().deterministicFeatures();
+        assertTrue(det.hasChorus(), "End shader must compile deterministic ChorusPlantFeature");
+        var chorusSpec = det.chorus().get(0);
+
+        // Find an END_HIGHLANDS chunk (well outside main island) with a solid island
+        NoiseBiomeResolver endResolver = biomeSource.createUncachedResolver(randomState);
+        int targetChunkX = Integer.MIN_VALUE;
+        int targetChunkZ = Integer.MIN_VALUE;
+        outer:
+        for (int cz = 70; cz < 110; cz++) {
+            for (int cx = 70; cx < 110; cx++) {
+                var b = endResolver.getNoiseBiome(QuartPos.fromBlock(cx * 16 + 8), 15, QuartPos.fromBlock(cz * 16 + 8));
+                if (b.is(Biomes.END_HIGHLANDS)) {
+                    // Check this chunk has >= 2 chorus rolls
+                    WorldgenRandom wgr = new WorldgenRandom(new XoroshiroRandomSource(TEST_SEED));
+                    long decSeed = wgr.setDecorationSeed(TEST_SEED, cx * 16, cz * 16);
+                    wgr.setFeatureSeed(decSeed, chorusSpec.featureIdx(), chorusSpec.stepIdx());
+                    int cnt = wgr.nextInt(chorusSpec.countMax() - chorusSpec.countMin() + 1) + chorusSpec.countMin();
+                    if (cnt >= 2) {
+                        targetChunkX = cx;
+                        targetChunkZ = cz;
+                        break outer;
+                    }
+                }
+            }
+        }
+        assertNotEquals(Integer.MIN_VALUE, targetChunkX, "Must find an END_HIGHLANDS chunk with chorus plants");
+
+        int ox = targetChunkX * 16 - 16;
+        int oz = targetChunkZ * 16 - 16;
+
+        ByteBuffer spirv = GlslToSpirvCompiler.compileComputeShader(compiled.glslSource(), "test_end_chorus.comp");
+        var endCities = compiled.endCities();
+        try (VulkanComputePipeline pipeline = new VulkanComputePipeline(
+                vulkan, spirv,
+                compiled.noiseTable().buildPermTableArray(),
+                compiled.biomes().rTreeBufferData(),
+                compiled.materials().clayBandBlockIds(),
+                endCities.atlasData(),
+                endCities.maxDispatchPieceInts(),
+                1, 64, 1, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
+        )) {
+            verifyDimensionOutput("end_chorus_d0", pipeline, compiled, randomState, settings, ox, oz, 1, 64, false);
+            verifyDimensionOutput("end_chorus_d1", pipeline, compiled, randomState, settings, ox, oz, 2, 64, false);
+            verifyDimensionOutput("end_chorus_d2", pipeline, compiled, randomState, settings, ox, oz, 4, 64, false);
+
+            int intsPerCol = pipeline.getIntsPerColumn();
+            List<BlockState> blockPalette = compiled.materials().blockPalette();
+            int[] snap = new int[64 * 64 * intsPerCol];
+            pipeline.dispatchAndRead(
+                    64, 1,
+                    (p, piecesBuf) -> writeParams(p, piecesBuf, compiled, ox, oz, 1, 64, 1, 1),
+                    out -> out.get(0, snap, 0, snap.length)
+            );
+
+            int chorusPlantBlocks = 0;
+            int chorusFlowerBlocks = 0;
+            int[][] surfaceY = new int[64][64];
+            BlockState[][][] gpuGrid = new BlockState[64][256][64];
+
+            for (int relZ = 0; relZ < 64; relZ++) {
+                for (int relX = 0; relX < 64; relX++) {
+                    int base = (relZ * 64 + relX) * intsPerCol;
+                    int rc = snap[base];
+                    int topEndStone = 0;
+                    for (int r = 0; r < rc; r++) {
+                        int w0 = snap[base + 1 + r * 2];
+                        int w1 = snap[base + 2 + r * 2];
+                        int bot = w0 & 0xFFF;
+                        int top = (w0 >>> 12) & 0xFFF;
+                        BlockState bs = blockPalette.get(w1 & 0xFFFF);
+                        for (int y = bot; y < top && y < 256; y++) {
+                            gpuGrid[relX][y][relZ] = bs;
+                            if (bs.is(Blocks.END_STONE) && y + 1 > topEndStone) {
+                                topEndStone = y + 1;
+                            } else if (bs.is(Blocks.CHORUS_PLANT)) {
+                                chorusPlantBlocks++;
+                            } else if (bs.is(Blocks.CHORUS_FLOWER)) {
+                                chorusFlowerBlocks++;
+                            }
+                        }
+                    }
+                    surfaceY[relX][relZ] = topEndStone;
+                }
+            }
+
+            // Simulate exact vanilla ChorusFlowerBlock.generatePlant in Java for the center chunk (targetChunkX, targetChunkZ)
+            // and verify GPU placed the EXACT same stems, branches, and flowers!
+            WorldgenRandom wgr = new WorldgenRandom(new XoroshiroRandomSource(TEST_SEED));
+            long decSeed = wgr.setDecorationSeed(TEST_SEED, targetChunkX * 16, targetChunkZ * 16);
+            wgr.setFeatureSeed(decSeed, chorusSpec.featureIdx(), chorusSpec.stepIdx());
+            int cnt = wgr.nextInt(chorusSpec.countMax() - chorusSpec.countMin() + 1) + chorusSpec.countMin();
+            int rootsVerified = 0;
+            int expectedVoxels = 0;
+            int matchedVoxels = 0;
+
+            for (int k = 0; k < cnt; k++) {
+                int rx = targetChunkX * 16 + wgr.nextInt(16);
+                int rz = targetChunkZ * 16 + wgr.nextInt(16);
+                int lx = rx - ox;
+                int lz = rz - oz;
+                var b = endResolver.getNoiseBiome(QuartPos.fromBlock(rx), 15, QuartPos.fromBlock(rz));
+                int ry = surfaceY[lx][lz];
+                if (ry <= 0 || !b.is(Biomes.END_HIGHLANDS)) {
+                    continue;
+                }
+                rootsVerified++;
+                // Run exact vanilla ChorusFlowerBlock.generatePlant on a tiny local map
+                Map<net.minecraft.core.BlockPos, BlockState> expected = new HashMap<>();
+                simulateVanillaChorusPlant(expected, new net.minecraft.core.BlockPos(rx, ry, rz), wgr);
+                for (var entry : expected.entrySet()) {
+                    var pos = entry.getKey();
+                    int gx = pos.getX() - ox;
+                    int gy = pos.getY();
+                    int gz = pos.getZ() - oz;
+                    if (gx >= 0 && gx < 64 && gz >= 0 && gz < 64 && gy >= 0 && gy < 256) {
+                        expectedVoxels++;
+                        BlockState actual = gpuGrid[gx][gy][gz];
+                        if (actual != null && actual.is(entry.getValue().getBlock())) {
+                            matchedVoxels++;
+                        }
+                    }
+                }
+            }
+
+            System.out.printf(Locale.ROOT,
+                    "Chorus Fruit GPU Detail-0 parity: roots=%d, exact voxels=%d/%d (%.2f%%), total tile plant=%d, flower=%d%n",
+                    rootsVerified, matchedVoxels, expectedVoxels,
+                    100.0 * matchedVoxels / Math.max(1, expectedVoxels),
+                    chorusPlantBlocks, chorusFlowerBlocks);
+            assertTrue(chorusPlantBlocks > 15, "Must emit CHORUS_PLANT stems/branches on END_HIGHLANDS");
+            assertTrue(chorusFlowerBlocks >= 2, "Must emit CHORUS_FLOWER tips on END_HIGHLANDS");
+            assertTrue(rootsVerified >= 1, "At least one chorus root must spawn on solid END_HIGHLANDS");
+            assertEquals(expectedVoxels, matchedVoxels,
+                    "GPU Chorus Fruit plants (stems, branches & flowers) must match vanilla ChorusFlowerBlock.generatePlant bit-for-bit!");
+
+            // Verify every interior CHORUS_PLANT voxel has exact 6-way PipeBlock connectivity
+            // (so DH 3.5.0 Detail-0 block models connect cleanly instead of rendering floating nubs!)
+            int connChecked = 0;
+            int connMismatches = 0;
+            int disconnectedNubs = 0;
+            for (int gx = 1; gx < 63; gx++) {
+                for (int gz = 1; gz < 63; gz++) {
+                    for (int gy = 1; gy < 255; gy++) {
+                        BlockState bs = gpuGrid[gx][gy][gz];
+                        if (bs == null || !bs.is(Blocks.CHORUS_PLANT)) {
+                            continue;
+                        }
+                        connChecked++;
+                        boolean expN = isChorusBlock(gpuGrid[gx][gy][gz - 1]);
+                        boolean expE = isChorusBlock(gpuGrid[gx + 1][gy][gz]);
+                        boolean expS = isChorusBlock(gpuGrid[gx][gy][gz + 1]);
+                        boolean expW = isChorusBlock(gpuGrid[gx - 1][gy][gz]);
+                        boolean expU = isChorusBlock(gpuGrid[gx][gy + 1][gz]);
+                        BlockState below = gpuGrid[gx][gy - 1][gz];
+                        boolean expD = isChorusBlock(below) || (below != null && below.is(Blocks.END_STONE));
+                        boolean actN = bs.getValue(PipeBlock.NORTH);
+                        boolean actE = bs.getValue(PipeBlock.EAST);
+                        boolean actS = bs.getValue(PipeBlock.SOUTH);
+                        boolean actW = bs.getValue(PipeBlock.WEST);
+                        boolean actU = bs.getValue(PipeBlock.UP);
+                        boolean actD = bs.getValue(PipeBlock.DOWN);
+                        if (!actN && !actE && !actS && !actW && !actU && !actD) {
+                            disconnectedNubs++;
+                        }
+                        if (actN != expN || actE != expE || actS != expS || actW != expW || actU != expU || actD != expD) {
+                            if (connMismatches < 10) {
+                                System.out.printf(Locale.ROOT,
+                                        "  CHORUS MISMATCH at (%d,%d,%d) below=%s exp=(N=%b,E=%b,S=%b,W=%b,U=%b,D=%b) act=(N=%b,E=%b,S=%b,W=%b,U=%b,D=%b)%n",
+                                        gx, gy, gz, below, expN, expE, expS, expW, expU, expD, actN, actE, actS, actW, actU, actD);
+                            }
+                            connMismatches++;
+                        }
+                    }
+                }
+            }
+            assertTrue(connChecked > 10, "Must check CHORUS_PLANT connectivity across interior voxels");
+            assertEquals(0, disconnectedNubs, "Zero CHORUS_PLANT voxels should be disconnected default-state nubs");
+            assertEquals(0, connMismatches, "Every CHORUS_PLANT voxel must match exact 6-way vanilla connectivity");
+
+            // Verify Detail 1 (blockStep=2) and Detail 2 (blockStep=4) emit zero chorus blocks
+            // (avoiding giant 2x2 / 4x4 full solid cubes where DH disables block models).
+            for (int step : new int[]{2, 4}) {
+                int[] coarseSnap = new int[64 * 64 * intsPerCol];
+                pipeline.dispatchAndRead(
+                        64, 1,
+                        (p, piecesBuf) -> writeParams(p, piecesBuf, compiled, ox, oz, step, 64, 1, 1),
+                        out -> out.get(0, coarseSnap, 0, coarseSnap.length)
+                );
+                int coarseChorus = 0;
+                for (int i = 0; i < 64 * 64; i++) {
+                    int base = i * intsPerCol;
+                    int rc = coarseSnap[base];
+                    for (int r = 0; r < rc; r++) {
+                        BlockState bs = blockPalette.get(coarseSnap[base + 2 + r * 2] & 0xFFFF);
+                        if (bs.is(Blocks.CHORUS_PLANT) || bs.is(Blocks.CHORUS_FLOWER)) {
+                            coarseChorus++;
+                        }
+                    }
+                }
+                assertEquals(0, coarseChorus, "Detail step=" + step + " must not emit giant full-cube chorus blocks");
+            }
+        } finally {
+            MemoryUtil.memFree(spirv);
+        }
+    }
+
+    private static boolean isChorusBlock(BlockState bs) {
+        return bs != null && (bs.is(Blocks.CHORUS_PLANT) || bs.is(Blocks.CHORUS_FLOWER));
+    }
+
+    @Test
+    void testBambooJungleDetail0LeafyAndDetail1Clean() {
+        var noiseSettingsLookup = lookup.lookupOrThrow(Registries.NOISE_SETTINGS);
+        var noiseLookup = lookup.lookupOrThrow(Registries.NOISE);
+        var paramListLookup = lookup.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
+
+        NoiseGeneratorSettings settings = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
+        RandomState randomState = RandomState.createForTesting(noiseLookup, TEST_SEED, settings);
+        BiomeSource biomeSource = MultiNoiseBiomeSource.createFromPreset(
+                paramListLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
+        NoiseBiomeResolver resolver = biomeSource.createUncachedResolver(randomState);
+
+        int targetX = Integer.MIN_VALUE;
+        int targetZ = Integer.MIN_VALUE;
+        outer:
+        for (int gz = -6000; gz <= 6000; gz += 64) {
+            for (int gx = -6000; gx <= 6000; gx += 64) {
+                var b = resolver.getNoiseBiome(QuartPos.fromBlock(gx + 32), 20, QuartPos.fromBlock(gz + 32));
+                if (b.is(Biomes.BAMBOO_JUNGLE)) {
+                    targetX = gx;
+                    targetZ = gz;
+                    break outer;
+                }
+            }
+        }
+        assertNotEquals(Integer.MIN_VALUE, targetX, "Must locate a BAMBOO_JUNGLE region in Overworld");
+
+        WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
+                settings, randomState, biomeSource, true, false,
+                4, DhParallelismConfig.MAX_RUNS_PER_COLUMN, WorldShaderAssembler.MAX_BATCH_TILES,
+                true, true, true, true, true, true, true, false,
+                null, null, true, true
+        );
+        ByteBuffer spirv = GlslToSpirvCompiler.compileComputeShader(compiled.glslSource(), "test_bamboo_jungle.comp");
+        try (VulkanComputePipeline pipeline = new VulkanComputePipeline(
+                vulkan, spirv,
+                compiled.noiseTable().buildPermTableArray(),
+                compiled.biomes().rTreeBufferData(),
+                compiled.materials().clayBandBlockIds(),
+                null, 0,
+                1, 64, 1, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
+        )) {
+            int intsPerCol = pipeline.getIntsPerColumn();
+            List<BlockState> blockPalette = compiled.materials().blockPalette();
+            int ox = targetX;
+            int oz = targetZ;
+
+            // Detail 0: verify mature leafy bamboo stalks (AGE=1 + NONE/SMALL/LARGE leaves, zero bare AGE=0 shoots)
+            int[] d0Snap = new int[64 * 64 * intsPerCol];
+            pipeline.dispatchAndRead(
+                    64, 1,
+                    (p, piecesBuf) -> writeParams(p, piecesBuf, compiled, ox, oz, 1, 64, 1, 1),
+                    out -> out.get(0, d0Snap, 0, d0Snap.length)
+            );
+            int bambooStem = 0;
+            int bambooSmall = 0;
+            int bambooLarge = 0;
+            int thinBabyBamboo = 0;
+            for (int i = 0; i < 64 * 64; i++) {
+                int base = i * intsPerCol;
+                int rc = d0Snap[base];
+                for (int r = 0; r < rc; r++) {
+                    int w0 = d0Snap[base + 1 + r * 2];
+                    int w1 = d0Snap[base + 2 + r * 2];
+                    int runH = ((w0 >>> 12) & 0xFFF) - (w0 & 0xFFF);
+                    BlockState bs = blockPalette.get(w1 & 0xFFFF);
+                    if (bs.is(Blocks.BAMBOO)) {
+                        if (bs.getValue(BambooStalkBlock.AGE) == 0) {
+                            thinBabyBamboo += runH;
+                        }
+                        BambooLeaves leaves = bs.getValue(BambooStalkBlock.LEAVES);
+                        if (leaves == BambooLeaves.NONE) bambooStem += runH;
+                        else if (leaves == BambooLeaves.SMALL) bambooSmall += runH;
+                        else if (leaves == BambooLeaves.LARGE) bambooLarge += runH;
+                    }
+                }
+            }
+            System.out.printf(Locale.ROOT,
+                    "Bamboo Jungle Detail-0: stem=%d, smallLeaves=%d, largeLeaves=%d, thinBaby=%d%n",
+                    bambooStem, bambooSmall, bambooLarge, thinBabyBamboo);
+            assertTrue(bambooStem > 20, "Detail 0 BAMBOO_JUNGLE must emit mature bamboo stems");
+            assertTrue(bambooSmall > 5, "Detail 0 BAMBOO_JUNGLE must emit SMALL bamboo leaves");
+            assertTrue(bambooLarge > 10, "Detail 0 BAMBOO_JUNGLE must emit LARGE bamboo leaves");
+            assertEquals(0, thinBabyBamboo, "Detail 0 BAMBOO_JUNGLE must not emit leafless AGE=0 baby shoots");
+
+            // Detail 1 (blockStep=2): verify zero bamboo blocks emitted (no giant 2x2 solid green pillars!)
+            int[] d1Snap = new int[64 * 64 * intsPerCol];
+            pipeline.dispatchAndRead(
+                    64, 1,
+                    (p, piecesBuf) -> writeParams(p, piecesBuf, compiled, ox, oz, 2, 64, 1, 1),
+                    out -> out.get(0, d1Snap, 0, d1Snap.length)
+            );
+            int d1Bamboo = 0;
+            for (int i = 0; i < 64 * 64; i++) {
+                int base = i * intsPerCol;
+                int rc = d1Snap[base];
+                for (int r = 0; r < rc; r++) {
+                    BlockState bs = blockPalette.get(d1Snap[base + 2 + r * 2] & 0xFFFF);
+                    if (bs.is(Blocks.BAMBOO)) {
+                        d1Bamboo++;
+                    }
+                }
+            }
+            assertEquals(0, d1Bamboo, "Detail 1 (blockStep=2) must not emit giant 2x2 solid bamboo pillars");
+        } finally {
+            MemoryUtil.memFree(spirv);
+        }
+    }
+
+    @Test
+    void testEndCityLayoutMatchesVanillaExact() throws Exception {
+        // Construct a real vanilla StructureTemplateManager backed by a temp dir + VanillaPackResources
+        // and verify EndCityStructureCompiler.generatePiecesThreadSafe matches Mojang's EndCityPieces.startHouseTower
+        // 100% piece-for-piece, origin-for-origin, rotation-for-rotation, bbox-for-bbox across 32 seeds!
+        var templates = EndCityStructureCompiler.loadTemplates(null);
+        assertNotNull(templates, "All 20 vanilla End City templates must load from classpath");
+
+        java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory("dhp_endcity_test");
+        try {
+            var levelStorage = net.minecraft.world.level.storage.LevelStorageSource.createDefault(tmpDir);
+            try (var access = levelStorage.createAccess("test")) {
+                try (var resourceManager = new net.minecraft.server.packs.resources.MultiPackResourceManager(
+                        net.minecraft.server.packs.PackType.SERVER_DATA,
+                        List.of())) {
+                    var templateManager = new net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager(
+                            resourceManager, access, net.minecraft.util.datafix.DataFixers.getDataFixer(),
+                            net.minecraft.core.registries.BuiltInRegistries.BLOCK);
+                    String[] names = {
+                            "base_floor", "base_roof", "second_floor_1", "second_floor_2", "second_roof",
+                            "third_floor_1", "third_floor_2", "third_roof", "tower_base", "tower_floor",
+                            "tower_piece", "tower_top", "fat_tower_base", "fat_tower_middle", "fat_tower_top",
+                            "bridge_end", "bridge_piece", "bridge_steep_stairs", "bridge_gentle_stairs", "ship"
+                    };
+                    for (int ti = 0; ti < names.length; ti++) {
+                        templateManager.store(net.minecraft.resources.Identifier.withDefaultNamespace("end_city/" + names[ti]), templates[ti]);
+                    }
+
+                    int totalCities = 32;
+                    int totalPiecesChecked = 0;
+                    int citiesWithShips = 0;
+                    for (int i = 0; i < totalCities; i++) {
+                        long s = TEST_SEED + i * 7919L;
+                        var startPos = new net.minecraft.core.BlockPos(1000 + i * 32, 62, -1000 - i * 32);
+                        var rot = net.minecraft.world.level.block.Rotation.values()[i & 3];
+
+                        var rngVanilla = new WorldgenRandom(new net.minecraft.world.level.levelgen.LegacyRandomSource(0L));
+                        rngVanilla.setLargeFeatureSeed(s, 60 + i, -60 - i);
+                        List<net.minecraft.world.level.levelgen.structure.StructurePiece> vanillaPieces = new java.util.ArrayList<>();
+                        net.minecraft.world.level.levelgen.structure.structures.EndCityPieces.startHouseTower(
+                                templateManager, startPos, rot, vanillaPieces, rngVanilla);
+
+                        var rngOurs = new WorldgenRandom(new net.minecraft.world.level.levelgen.LegacyRandomSource(0L));
+                        rngOurs.setLargeFeatureSeed(s, 60 + i, -60 - i);
+                        var ourPieces = EndCityStructureCompiler.generatePiecesThreadSafe(templates, startPos, rot, rngOurs);
+
+                        assertEquals(vanillaPieces.size(), ourPieces.size(),
+                                "Piece count mismatch for city #" + i + " (seed=" + s + ")");
+                        boolean hasShip = false;
+                        for (int p = 0; p < vanillaPieces.size(); p++) {
+                            var vp = (net.minecraft.world.level.levelgen.structure.structures.EndCityPieces.EndCityPiece) vanillaPieces.get(p);
+                            var op = ourPieces.get(p);
+                            assertEquals(vp.templatePosition(), op.origin(),
+                                    "Piece #" + p + " origin mismatch in city #" + i);
+                            assertEquals(vp.placeSettings().getRotation(), op.rotation(),
+                                    "Piece #" + p + " rotation mismatch in city #" + i);
+                            assertEquals(vp.getBoundingBox(), op.boundingBox(),
+                                    "Piece #" + p + " boundingBox mismatch in city #" + i);
+                            if (op.templateId() == 19) {
+                                hasShip = true;
+                            }
+                            totalPiecesChecked++;
+                        }
+                        if (hasShip) citiesWithShips++;
+                    }
+                    System.out.printf(Locale.ROOT,
+                            "End City layout parity: 100.00%% exact across %d cities (%d pieces, %d ships)%n",
+                            totalCities, totalPiecesChecked, citiesWithShips);
+                    assertTrue(totalPiecesChecked > 500, "Must verify hundreds of End City pieces");
+                    assertTrue(citiesWithShips > 5, "Must verify multiple End Ships");
+                }
+            }
+        } finally {
+            try (var walk = java.nio.file.Files.walk(tmpDir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    private static void simulateVanillaChorusPlant(
+            Map<net.minecraft.core.BlockPos, BlockState> world,
+            net.minecraft.core.BlockPos root,
+            net.minecraft.util.RandomSource rand
+    ) {
+        world.put(root, Blocks.CHORUS_PLANT.defaultBlockState());
+        simulateVanillaChorusRecursive(world, root, rand, root, 8, 0);
+    }
+
+    private static void simulateVanillaChorusRecursive(
+            Map<net.minecraft.core.BlockPos, BlockState> world,
+            net.minecraft.core.BlockPos cur,
+            net.minecraft.util.RandomSource rand,
+            net.minecraft.core.BlockPos root,
+            int maxDist,
+            int depth
+    ) {
+        int h = rand.nextInt(4) + 1;
+        if (depth == 0) h++;
+        for (int i = 0; i < h; i++) {
+            var p = cur.above(i + 1);
+            if (!allHorizEmpty(world, p, null)) return;
+            world.put(p, Blocks.CHORUS_PLANT.defaultBlockState());
+        }
+        boolean branched = false;
+        if (depth < 4) {
+            int bCnt = rand.nextInt(4);
+            if (depth == 0) bCnt++;
+            for (int j = 0; j < bCnt; j++) {
+                var dir = net.minecraft.core.Direction.Plane.HORIZONTAL.getRandomDirection(rand);
+                var np = cur.above(h).relative(dir);
+                if (Math.abs(np.getX() - root.getX()) < maxDist && Math.abs(np.getZ() - root.getZ()) < maxDist
+                        && !world.containsKey(np) && !world.containsKey(np.below())
+                        && allHorizEmpty(world, np, dir.getOpposite())) {
+                    branched = true;
+                    world.put(np, Blocks.CHORUS_PLANT.defaultBlockState());
+                    simulateVanillaChorusRecursive(world, np, rand, root, maxDist, depth + 1);
+                }
+            }
+        }
+        if (!branched) {
+            world.put(cur.above(h), Blocks.CHORUS_FLOWER.defaultBlockState());
+        }
+    }
+
+    private static boolean allHorizEmpty(
+            Map<net.minecraft.core.BlockPos, BlockState> world,
+            net.minecraft.core.BlockPos pos,
+            net.minecraft.core.Direction exclude
+    ) {
+        for (var d : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+            if (d != exclude && world.containsKey(pos.relative(d))) {
+                return false;
+            }
+        }
+        return true;
     }
 }

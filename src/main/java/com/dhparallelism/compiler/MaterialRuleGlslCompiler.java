@@ -1,11 +1,14 @@
 package com.dhparallelism.compiler;
 
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeSource;
+import net.minecraft.world.level.block.BambooStalkBlock;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BambooLeaves;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.Noises;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -14,6 +17,7 @@ import net.minecraft.world.level.levelgen.material.MaterialSystem;
 import net.minecraft.world.level.levelgen.material.condition.*;
 import net.minecraft.world.level.levelgen.material.rule.*;
 import net.minecraft.world.level.levelgen.placement.CaveSurface;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager;
 import net.minecraft.world.level.levelgen.synth.Noise;
 import net.minecraft.world.level.levelgen.synth.NormalNoise;
 
@@ -40,7 +44,9 @@ public final class MaterialRuleGlslCompiler {
             int snowLayerBlockId,
             int snowBlockId,
             int spruceLeavesBlockId,
-            DeterministicFeatureCompiler.CompiledFeatures deterministicFeatures
+            DeterministicFeatureCompiler.CompiledFeatures deterministicFeatures,
+            EndCityStructureCompiler.CompiledEndCities endCities,
+            LandmarkStructureCompiler.CompiledLandmarks landmarks
     ) {}
 
     private final RandomState randomState;
@@ -74,8 +80,43 @@ public final class MaterialRuleGlslCompiler {
             boolean enableProceduralTrees,
             boolean enableSnowAndIce
     ) {
+        return compile(settings, randomState, noiseTable, biomeSource, compiledBiomes,
+                enableMaterialRules, enableProceduralTrees, enableSnowAndIce, null, false);
+    }
+
+    public static CompiledMaterials compile(
+            NoiseGeneratorSettings settings,
+            RandomState randomState,
+            NoiseLayerTable noiseTable,
+            BiomeSource biomeSource,
+            BiomeTreeCompiler.CompiledBiomes compiledBiomes,
+            boolean enableMaterialRules,
+            boolean enableProceduralTrees,
+            boolean enableSnowAndIce,
+            StructureTemplateManager templateManager,
+            boolean compileLandmarks
+    ) {
+        return compile(settings, randomState, noiseTable, biomeSource, compiledBiomes,
+                enableMaterialRules, enableProceduralTrees, enableSnowAndIce,
+                null, templateManager, compileLandmarks);
+    }
+
+    public static CompiledMaterials compile(
+            NoiseGeneratorSettings settings,
+            RandomState randomState,
+            NoiseLayerTable noiseTable,
+            BiomeSource biomeSource,
+            BiomeTreeCompiler.CompiledBiomes compiledBiomes,
+            boolean enableMaterialRules,
+            boolean enableProceduralTrees,
+            boolean enableSnowAndIce,
+            HolderLookup.Provider registryAccess,
+            StructureTemplateManager templateManager,
+            boolean compileLandmarks
+    ) {
         MaterialRuleGlslCompiler compiler = new MaterialRuleGlslCompiler(randomState, noiseTable, compiledBiomes);
-        return compiler.compileInternal(settings, biomeSource, enableMaterialRules, enableProceduralTrees, enableSnowAndIce);
+        return compiler.compileInternal(settings, biomeSource, enableMaterialRules, enableProceduralTrees,
+                enableSnowAndIce, registryAccess, templateManager, compileLandmarks);
     }
 
     private CompiledMaterials compileInternal(
@@ -83,7 +124,10 @@ public final class MaterialRuleGlslCompiler {
             BiomeSource biomeSource,
             boolean enableMaterialRules,
             boolean enableProceduralTrees,
-            boolean enableSnowAndIce
+            boolean enableSnowAndIce,
+            HolderLookup.Provider registryAccess,
+            StructureTemplateManager templateManager,
+            boolean compileLandmarks
     ) {
         BlockState defaultFluid = settings.defaultFluid();
         boolean fluidIsAir = defaultFluid.isAir();
@@ -98,7 +142,12 @@ public final class MaterialRuleGlslCompiler {
             blockToId.put(defaultFluid, BLOCK_ID_FLUID);
         }
 
-        BlockState fallbackSolid = Blocks.STONE.defaultBlockState();
+        BlockState fallbackSolid = settings.materialRule() != null
+                ? inferDefaultSolidBlock(settings.materialRule().value())
+                : null;
+        if (fallbackSolid == null || fallbackSolid.isAir()) {
+            fallbackSolid = Blocks.STONE.defaultBlockState();
+        }
         blockPalette.add(fallbackSolid);
         blockToId.put(fallbackSolid, BLOCK_ID_FALLBACK_SOLID);
 
@@ -114,9 +163,10 @@ public final class MaterialRuleGlslCompiler {
         NoiseLayerTable.NoiseStackRef surfaceSecRef = registerNoise("mat_surface_sec", NoiseReflector.getSurfaceSecondaryNoise(materialSystem), 1.0, 0.0);
         NoiseLayerTable.NoiseStackRef clayOffRef = registerNoise("mat_clay_off", NoiseReflector.getClayBandsOffsetNoise(materialSystem), 1.0, 0.0);
 
-        helpers.append("int evalSurfaceDepth(float lx, float lz, int wx, int wz) {\n");
+        helpers.append("int evalSurfaceDepth(float lx, float lz, int wx, int wz, out float outSurfaceNoise) {\n");
         helpers.append("    float n = ").append(surfaceRef.glslFuncName()).append("(").append(surfaceRef.firstOctaveIndex()).append(", ")
                 .append(surfaceRef.octaveCount()).append(", lx, 0.0, lz);\n");
+        helpers.append("    outSurfaceNoise = n;\n");
         helpers.append("    float r = hash01(wx, 0, wz, 0x9E3779B9u) * 0.25;\n");
         helpers.append("    return int(n * 2.75 + 3.0 + r);\n");
         helpers.append("}\n");
@@ -141,7 +191,7 @@ public final class MaterialRuleGlslCompiler {
         evalMat.append("uint evalMaterialBlock(\n");
         evalMat.append("    float lx, float lz, int wx, int wy, int wz,\n");
         evalMat.append("    uint biomeId, int stoneDepthAbove, int stoneDepthBelow,\n");
-        evalMat.append("    int waterHeight, int surfaceDepth, float surfaceSecondary,\n");
+        evalMat.append("    int waterHeight, int surfaceDepth, float surfaceNoiseVal, float surfaceSecondary,\n");
         evalMat.append("    int prelimSurface, bool isSteep\n");
         evalMat.append(") {\n");
 
@@ -157,10 +207,16 @@ public final class MaterialRuleGlslCompiler {
         int snowBlockId = internBlock(Blocks.SNOW_BLOCK.defaultBlockState());
         int spruceLeavesBlockId = enableProceduralTrees ? internBlock(Blocks.SPRUCE_LEAVES.defaultBlockState()) : BLOCK_ID_AIR;
 
-        // Compile deterministic vanilla Xoroshiro128++ feature specs (icebergs, seabed/river disks, ice spikes, trees)
-        // BEFORE emitting block metadata tables so all feature blocks get light/soil/disk-class metadata!
+        // Compile deterministic vanilla Xoroshiro128++ feature specs (icebergs, seabed/river disks, ice spikes, trees, chorus)
+        // and unified Landmark Structure voxel atlas BEFORE emitting block metadata tables so all feature/structure blocks get light/soil metadata!
         DeterministicFeatureCompiler.CompiledFeatures detFeatures = DeterministicFeatureCompiler.compile(
                 biomeSource, compiledBiomes, this::internBlock, enableProceduralTrees);
+        LandmarkStructureCompiler.CompiledLandmarks landmarks = compileLandmarks
+                ? LandmarkStructureCompiler.compile(
+                        settings, randomState, biomeSource, compiledBiomes,
+                        registryAccess, templateManager, this::internBlock, true)
+                : null;
+        EndCityStructureCompiler.CompiledEndCities endCities = landmarks != null ? landmarks.legacyEndCities() : null;
 
         emitBiomeTreeTable(enableProceduralTrees);
         emitBiomeFoliageTable(enableProceduralTrees);
@@ -179,7 +235,9 @@ public final class MaterialRuleGlslCompiler {
                 snowLayerBlockId,
                 snowBlockId,
                 spruceLeavesBlockId,
-                detFeatures
+                detFeatures,
+                endCities,
+                landmarks
         );
     }
 
@@ -381,10 +439,17 @@ public final class MaterialRuleGlslCompiler {
             BlockState flower2
     ) {}
 
+    private static BlockState matureBambooState(BambooLeaves leaves) {
+        return Blocks.BAMBOO.defaultBlockState()
+                .setValue(BambooStalkBlock.AGE, 1)
+                .setValue(BambooStalkBlock.LEAVES, leaves)
+                .setValue(BambooStalkBlock.STAGE, 0);
+    }
+
     private static FoliageSpec foliageSpecForBiome(String path) {
         return switch (path) {
-            case "bamboo_jungle" -> new FoliageSpec(2, 60, 12, 58,
-                    Blocks.BAMBOO.defaultBlockState(), displayState(Blocks.TALL_GRASS),
+            case "bamboo_jungle" -> new FoliageSpec(2, 60, 12, 42,
+                    matureBambooState(BambooLeaves.NONE), displayState(Blocks.TALL_GRASS),
                     Blocks.SHORT_GRASS.defaultBlockState(), Blocks.FERN.defaultBlockState());
             case "sunflower_plains" -> new FoliageSpec(1, 56, 36, 48,
                     Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
@@ -413,9 +478,9 @@ public final class MaterialRuleGlslCompiler {
             case "taiga", "old_growth_pine_taiga", "old_growth_spruce_taiga", "windswept_forest" -> new FoliageSpec(3, 42, 12, 30,
                     Blocks.FERN.defaultBlockState(), displayState(Blocks.LARGE_FERN),
                     matureState(Blocks.SWEET_BERRY_BUSH), Blocks.SHORT_GRASS.defaultBlockState());
-            case "swamp", "mangrove_swamp" -> new FoliageSpec(1, 46, 18, 28,
+            case "swamp", "mangrove_swamp" -> new FoliageSpec(1, 38, 5, 22,
                     Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
-                    Blocks.BLUE_ORCHID.defaultBlockState(), Blocks.FERN.defaultBlockState());
+                    Blocks.BLUE_ORCHID.defaultBlockState(), Blocks.SHORT_GRASS.defaultBlockState());
             case "windswept_hills", "windswept_gravelly_hills", "wooded_badlands", "river" -> new FoliageSpec(1, 24, 4, 16,
                     Blocks.SHORT_GRASS.defaultBlockState(), displayState(Blocks.TALL_GRASS),
                     Blocks.DANDELION.defaultBlockState(), Blocks.POPPY.defaultBlockState());
@@ -436,7 +501,22 @@ public final class MaterialRuleGlslCompiler {
         List<Holder<Biome>> palette = compiledBiomes.biomePalette();
         int count = Math.max(1, palette.size());
         int sugarCaneId = internBlock(Blocks.SUGAR_CANE.defaultBlockState());
+        boolean hasBambooJungle = false;
+        if (enableProceduralTrees) {
+            for (Holder<Biome> holder : palette) {
+                if ("bamboo_jungle".equals(holder.unwrapKey().map(k -> k.identifier().getPath()).orElse(""))) {
+                    hasBambooJungle = true;
+                    break;
+                }
+            }
+        }
+        int bambooStemId = hasBambooJungle ? internBlock(matureBambooState(BambooLeaves.NONE)) : BLOCK_ID_AIR;
+        int bambooSmallId = hasBambooJungle ? internBlock(matureBambooState(BambooLeaves.SMALL)) : BLOCK_ID_AIR;
+        int bambooLargeId = hasBambooJungle ? internBlock(matureBambooState(BambooLeaves.LARGE)) : BLOCK_ID_AIR;
         helpers.append("const uint BLOCK_SUGAR_CANE = ").append(sugarCaneId).append("u;\n");
+        helpers.append("const uint BLOCK_BAMBOO_STEM = ").append(bambooStemId).append("u;\n");
+        helpers.append("const uint BLOCK_BAMBOO_SMALL = ").append(bambooSmallId).append("u;\n");
+        helpers.append("const uint BLOCK_BAMBOO_LARGE = ").append(bambooLargeId).append("u;\n");
         helpers.append("const uvec4 BIOME_FOLIAGE_CFG[").append(count).append("] = uvec4[](");
         if (palette.isEmpty()) {
             helpers.append("uvec4(0u)");
@@ -486,7 +566,8 @@ public final class MaterialRuleGlslCompiler {
             case "cold_ocean", "deep_cold_ocean" -> new AquaticSpec(108, 64, 92, 0);
             case "frozen_ocean", "deep_frozen_ocean" -> new AquaticSpec(32, 24, 0, 0);
             case "river" -> new AquaticSpec(84, 38, 0, 0);
-            case "swamp", "mangrove_swamp" -> new AquaticSpec(115, 52, 0, 0);
+            case "swamp" -> new AquaticSpec(115, 52, 0, 2); // bit 1 = swamp lily pads
+            case "mangrove_swamp" -> new AquaticSpec(115, 52, 0, 0);
             default -> null;
         };
     }
@@ -498,6 +579,7 @@ public final class MaterialRuleGlslCompiler {
         int tallSeagrassId = enableAquatic ? internBlock(displayState(Blocks.TALL_SEAGRASS)) : BLOCK_ID_AIR;
         int kelpId = enableAquatic ? internBlock(Blocks.KELP.defaultBlockState()) : BLOCK_ID_AIR;
         int kelpPlantId = enableAquatic ? internBlock(Blocks.KELP_PLANT.defaultBlockState()) : BLOCK_ID_AIR;
+        int lilyPadId = enableAquatic ? internBlock(Blocks.LILY_PAD.defaultBlockState()) : BLOCK_ID_AIR;
         int[] coralIds = enableAquatic ? new int[]{
                 internBlock(Blocks.TUBE_CORAL_BLOCK.defaultBlockState()),
                 internBlock(Blocks.BRAIN_CORAL_BLOCK.defaultBlockState()),
@@ -519,6 +601,7 @@ public final class MaterialRuleGlslCompiler {
         helpers.append("const uint BLOCK_TALL_SEAGRASS = ").append(tallSeagrassId).append("u;\n");
         helpers.append("const uint BLOCK_KELP = ").append(kelpId).append("u;\n");
         helpers.append("const uint BLOCK_KELP_PLANT = ").append(kelpPlantId).append("u;\n");
+        helpers.append("const uint BLOCK_LILY_PAD = ").append(lilyPadId).append("u;\n");
         helpers.append("const uint BLOCK_CORALS[5] = uint[](")
                 .append(coralIds[0]).append("u, ")
                 .append(coralIds[1]).append("u, ")
@@ -739,6 +822,27 @@ public final class MaterialRuleGlslCompiler {
         helpers.append("}\n");
     }
 
+    private static BlockState inferDefaultSolidBlock(MaterialRule rawRule) {
+        if (rawRule == null) {
+            return null;
+        }
+        MaterialRule rule = unwrapRule(rawRule);
+        if (rule instanceof BlockRule br) {
+            BlockState st = br.resultState();
+            return (st != null && !st.isAir()) ? st : null;
+        }
+        if (rule instanceof SequenceRule sr) {
+            List<MaterialRule> seq = sr.sequence();
+            for (int i = seq.size() - 1; i >= 0; i--) {
+                BlockState nested = inferDefaultSolidBlock(seq.get(i));
+                if (nested != null && !nested.isAir()) {
+                    return nested;
+                }
+            }
+        }
+        return null;
+    }
+
     /**
      * Emits MaterialRule directly as clean early-return statements inside evalMaterialBlock.
      * Returns true if this rule unconditionally returns (dead-code eliminates trailing rules).
@@ -858,7 +962,7 @@ public final class MaterialRuleGlslCompiler {
                 rhs.append(" + surfaceDepth");
             }
             if (sdc.secondaryDepthRange() > 0) {
-                rhs.append(" + int(clamp((surfaceSecondary + 1.0) * 0.5, 0.0, 1.0) * ")
+                rhs.append(" + int(((surfaceSecondary + 1.0) * 0.5) * ")
                         .append(DensityGlslCompiler.fmtFloat(sdc.secondaryDepthRange())).append(")");
             }
             return "(" + depthVar + " <= (" + rhs + "))";
@@ -878,6 +982,14 @@ public final class MaterialRuleGlslCompiler {
             return "verticalGradient(wx, wy, wz, " + trueY + ", " + falseY + ", " + Integer.toUnsignedString(salt) + "u)";
         } else if (cond instanceof NoiseThresholdCondition ntc) {
             ResourceKey<NormalNoise> key = ntc.noise();
+            if (!ntc.is3d() && Noises.SURFACE.equals(key)) {
+                return "inRange(surfaceNoiseVal, " + DensityGlslCompiler.fmtFloat((float) ntc.minThreshold())
+                        + ", " + DensityGlslCompiler.fmtFloat((float) ntc.maxThreshold()) + ")";
+            }
+            if (!ntc.is3d() && Noises.SURFACE_SECONDARY.equals(key)) {
+                return "inRange(surfaceSecondary, " + DensityGlslCompiler.fmtFloat((float) ntc.minThreshold())
+                        + ", " + DensityGlslCompiler.fmtFloat((float) ntc.maxThreshold()) + ")";
+            }
             Noise noise = randomState.getOrCreateNoise(key);
             NoiseLayerTable.NoiseStackRef ref = registerNoise(
                     "mat_nt_" + key.identifier().getPath(),
@@ -891,7 +1003,8 @@ public final class MaterialRuleGlslCompiler {
             return "inRange(" + call + ", " + DensityGlslCompiler.fmtFloat((float) ntc.minThreshold())
                     + ", " + DensityGlslCompiler.fmtFloat((float) ntc.maxThreshold()) + ")";
         } else if (cond instanceof AbovePreliminarySurfaceCondition) {
-            return "(wy >= prelimSurface)";
+            // Exact MC 26.4 MaterialRuleContext.getMinSurfaceLevel(): floor(prelimSurface) + surfaceDepth - 8
+            return "(wy >= (prelimSurface + surfaceDepth - 8))";
         } else if (cond instanceof SteepCondition) {
             return "isSteep";
         } else if (cond instanceof TemperatureCondition) {

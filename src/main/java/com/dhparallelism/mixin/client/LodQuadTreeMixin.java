@@ -82,13 +82,15 @@ public abstract class LodQuadTreeMixin {
     }
 
     @Inject(
-            method = "onDetailLevelTooLow(Lcom/seibel/distanthorizons/core/pos/blockPos/DhBlockPos2D;Lcom/seibel/distanthorizons/core/util/objects/quadTree/QuadNode;Lcom/seibel/distanthorizons/core/util/objects/quadTree/QuadNode;)Z",
-            at = @At("RETURN")
+            method = "onDetailLevelTooLow(Lcom/seibel/distanthorizons/core/pos/blockPos/DhBlockPos2D;Lcom/seibel/distanthorizons/core/util/objects/quadTree/QuadNode;Lcom/seibel/distanthorizons/core/util/objects/quadTree/QuadNode;Z)Z",
+            at = @At("RETURN"),
+            require = 0
     )
     private void dhParallelism$keepParentWhileChildrenAreEmpty(
             DhBlockPos2D targetPos,
             QuadNode<LodRenderSection> rootNode,
             QuadNode<LodRenderSection> parentNode,
+            boolean parentEnabled,
             CallbackInfoReturnable<Boolean> cir
     ) {
         // Strictly zoom-only: never interfere with normal unzoomed QuadTree loading/subdivision
@@ -179,7 +181,7 @@ public abstract class LodQuadTreeMixin {
         int dropOff = (int) (Math.log(dist / unit) / logBase);
         byte unzoomedDataDetail = (byte) Math.max((int) this.maxLeafRenderDetailLevel, Math.min(14, dropOff));
         if (unzoomedDataDetail == 0
-                && dhParallelism$shouldGateDetail0WhenUnzoomed(targetPos, centerX, centerZ, radius)) {
+                && dhParallelism$shouldGateDetail0WhenUnzoomed(targetPos, parentDetail, centerX, centerZ, radius)) {
             unzoomedDataDetail = 1;
         }
         byte unzoomedSectionDetail = (byte) (Math.min((int) unzoomedDataDetail, (int) this.minRootRenderDetailLevel) + 6);
@@ -193,8 +195,8 @@ public abstract class LodQuadTreeMixin {
     ) {
         for (int i = 0; i < 4; i++) {
             QuadNode<LodRenderSection> child = parent.getChildByIndex(i);
-            holder.removeEnableAndDisableNode(child);
             if (child != null) {
+                holder.removeEnableAndDisableNode(child);
                 dhParallelism$disableSubtree(child, holder);
             }
         }
@@ -240,6 +242,7 @@ public abstract class LodQuadTreeMixin {
     @Unique
     private static boolean dhParallelism$shouldGateDetail0WhenUnzoomed(
             DhBlockPos2D targetPos,
+            byte sectionDetail,
             int centerX,
             int centerZ,
             double radius
@@ -249,7 +252,7 @@ public abstract class LodQuadTreeMixin {
             return false;
         }
         DhParallelismConfig config = manager.getConfig();
-        if (!config.enabled || config.forceDetail0Everywhere || config.lazyDetail0RadiusChunks < 0) {
+        if (!config.enabled || config.lazyDetail0RadiusChunks < 0) {
             return false;
         }
 
@@ -262,7 +265,20 @@ public abstract class LodQuadTreeMixin {
             effectiveChunks = Math.max(4, mcRd + 2);
         }
 
-        double edgeDistBlocks = Math.hypot((double) centerX - targetPos.x, (double) centerZ - targetPos.z) - radius;
+        // For Detail-0 (section detail 6) and Detail-1 (section detail 7) nodes, evaluate distance
+        // using the shared 128x128 Detail-1 parent cell center & radius so a Detail-1 parent and all
+        // 4 of its Detail-0 children ALWAYS agree on the gating decision (eliminates neighbor detail
+        // mismatches and extra skirt geometry along the Detail-0 ring boundary).
+        double evalCenterX = centerX;
+        double evalCenterZ = centerZ;
+        double evalRadius = radius;
+        if (sectionDetail <= 7) {
+            evalCenterX = (Math.floorDiv(centerX, 128) * 128) + 64.0;
+            evalCenterZ = (Math.floorDiv(centerZ, 128) * 128) + 64.0;
+            evalRadius = 128.0 * (Math.sqrt(2.0) / 2.0);
+        }
+
+        double edgeDistBlocks = Math.hypot(evalCenterX - targetPos.x, evalCenterZ - targetPos.z) - evalRadius;
         return edgeDistBlocks > effectiveChunks * 16.0;
     }
 
@@ -290,7 +306,8 @@ public abstract class LodQuadTreeMixin {
             return;
         }
 
-        if (dhParallelism$shouldGateDetail0WhenUnzoomed(targetPos, centerX, centerZ, radius)) {
+        byte sectionDetail = DhSectionPos.getDetailLevel(pos);
+        if (dhParallelism$shouldGateDetail0WhenUnzoomed(targetPos, sectionDetail, centerX, centerZ, radius)) {
             cir.setReturnValue((byte) 1);
         }
     }

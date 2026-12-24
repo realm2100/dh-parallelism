@@ -8,14 +8,19 @@ import net.minecraft.core.HolderLookup;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.*;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.*;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 
@@ -106,29 +111,30 @@ public final class SeedVerifier {
         return BiomeManager.obfuscateSeed(candidateSeed) == actualBiomeZoomSeed;
     }
 
+    /** Lightweight immutable column sample captured on the client render thread in <0.1 ms. */
+    public record ClientColumnSample(int wx, int sampleY, int wz, int surfaceY, Identifier biomeId) {}
+
+    public static boolean isVanillaSupportedDimension(ResourceKey<Level> dimension) {
+        return Level.OVERWORLD.equals(dimension) || Level.NETHER.equals(dimension) || Level.END.equals(dimension);
+    }
+
     /**
-     * Verifies {@code candidateSeed} against currently loaded chunks in {@link ClientLevel}
-     * around {@code centerPos} by comparing both 3D biomes and NoiseRouter surface terrain heights.
+     * Captures up to 96 column samples (2 per chunk across up to 48 loaded chunks) on the client
+     * render thread without building vanilla registries or evaluating any noise functions.
      */
-    public static VerificationResult verifyAgainstClientLevel(
+    public static List<ClientColumnSample> snapshotClientLevel(
             ClientLevel level,
             BlockPos centerPos,
-            long candidateSeed,
-            DimensionWorldgen worldgen
+            ResourceKey<Level> dimension
     ) {
-        NoiseBiomeResolver expectedBiomes = worldgen.biomeSource().createUncachedResolver(worldgen.randomState());
-        DensityFunction finalDensity = worldgen.settings().noiseRouter().finalDensity();
-        int minY = worldgen.settings().noiseSettings().minY();
-        int maxY = minY + worldgen.settings().noiseSettings().height() - 1;
-        boolean checkHeights = !worldgen.hasCeiling(); // Overworld & End have unambiguous top surfaces
-
+        boolean hasCeiling = Level.NETHER.equals(dimension);
+        boolean checkHeights = !hasCeiling;
+        int minY = level.getMinY();
+        int maxY = minY + level.getHeight() - 1;
         int centerCx = centerPos.getX() >> 4;
         int centerCz = centerPos.getZ() >> 4;
-        int biomeSamples = 0;
-        int biomeMatches = 0;
-        int heightSamples = 0;
-        double totalHeightDiff = 0.0;
 
+        List<ClientColumnSample> samples = new ArrayList<>(96);
         int maxChunks = 48;
         int scannedChunks = 0;
         outer:
@@ -146,44 +152,68 @@ public final class SeedVerifier {
 
                     int baseX = (centerCx + dx) << 4;
                     int baseZ = (centerCz + dz) << 4;
-
-                    // Sample 2 well-spaced columns per loaded chunk
                     for (int s = 0; s < 2; s++) {
-                        int lx = (s == 0) ? 4 : 12;
-                        int lz = (s == 0) ? 4 : 12;
+                        int lx = (s == 0) ? 6 : 10;
+                        int lz = (s == 0) ? 6 : 10;
                         int wx = baseX + lx;
                         int wz = baseZ + lz;
-
-                        int surfaceY = chunk.getHeight(Heightmap.Types.OCEAN_FLOOR, lx, lz);
-                        int sampleY = Math.max(minY + 4, Math.min(maxY - 4, surfaceY));
-
-                        // Biome check by ResourceKey identifier (client & vanilla registries are distinct instances)
-                        int qx = QuartPos.fromBlock(wx);
-                        int qy = QuartPos.fromBlock(sampleY);
-                        int qz = QuartPos.fromBlock(wz);
-                        Holder<Biome> actualBiome = chunk.getBiome(qx, qy, qz);
-                        Holder<Biome> expectedBiome = expectedBiomes.getNoiseBiome(qx, qy, qz);
-                        Optional<ResourceKey<Biome>> actualKey = actualBiome.unwrapKey();
-                        Optional<ResourceKey<Biome>> expectedKey = expectedBiome.unwrapKey();
-                        if (actualKey.isPresent() && expectedKey.isPresent()) {
-                            biomeSamples++;
-                            if (actualKey.get().equals(expectedKey.get())) {
-                                biomeMatches++;
-                            }
-                        }
-
-                        // Terrain surface height check (coarse 4-block march + 1-block refine, <3ms total)
-                        if (checkHeights && surfaceY > minY + 4 && surfaceY < maxY - 4) {
-                            int predY = estimateSurfaceY(worldgen.randomState(), finalDensity, wx, wz, minY, maxY);
-                            heightSamples++;
-                            totalHeightDiff += Math.abs(predY - surfaceY);
-                        }
+                        int surfaceY = checkHeights
+                                ? findClientTerrainSurfaceY(chunk, baseX, baseZ, lx, lz, minY, maxY)
+                                : 64;
+                        int sampleY = hasCeiling
+                                ? Math.max(minY + 4, Math.min(maxY - 4, 64))
+                                : Math.max(minY + 4, Math.min(maxY - 4, surfaceY));
+                        Holder<Biome> actualBiome = chunk.getBiome(wx, sampleY, wz);
+                        Identifier biomeId = actualBiome.unwrapKey().map(ResourceKey::identifier).orElse(null);
+                        samples.add(new ClientColumnSample(wx, sampleY, wz, surfaceY, biomeId));
                     }
-
                     if (scannedChunks >= maxChunks) {
                         break outer;
                     }
                 }
+            }
+        }
+        return samples;
+    }
+
+    /**
+     * Thread-safe verification against a pre-captured {@link ClientColumnSample} list.
+     * Safe to run entirely on a background worker thread so the render thread never stalls.
+     */
+    public static VerificationResult verifyAgainstSnapshot(
+            List<ClientColumnSample> samples,
+            long candidateSeed,
+            DimensionWorldgen worldgen
+    ) {
+        NoiseBiomeResolver expectedBiomes = worldgen.biomeSource().createUncachedResolver(worldgen.randomState());
+        DensityFunction finalDensity = worldgen.settings().noiseRouter().finalDensity();
+        int minY = worldgen.settings().noiseSettings().minY();
+        int maxY = minY + worldgen.settings().noiseSettings().height() - 1;
+        boolean checkHeights = !worldgen.hasCeiling();
+
+        int biomeSamples = 0;
+        int biomeMatches = 0;
+        int heightSamples = 0;
+        double totalHeightDiff = 0.0;
+
+        for (ClientColumnSample sample : samples) {
+            int sampleY = Math.max(minY + 4, Math.min(maxY - 4, sample.sampleY()));
+            int qx = QuartPos.fromBlock(sample.wx());
+            int qy = QuartPos.fromBlock(sampleY);
+            int qz = QuartPos.fromBlock(sample.wz());
+            Holder<Biome> expectedBiome = expectedBiomes.getNoiseBiome(qx, qy, qz);
+            Optional<ResourceKey<Biome>> expectedKey = expectedBiome.unwrapKey();
+            if (sample.biomeId() != null && expectedKey.isPresent()) {
+                biomeSamples++;
+                if (sample.biomeId().equals(expectedKey.get().identifier())) {
+                    biomeMatches++;
+                }
+            }
+
+            if (checkHeights && sample.surfaceY() > minY + 4 && sample.surfaceY() < maxY - 4) {
+                int predY = estimateSurfaceY(worldgen.randomState(), finalDensity, sample.wx(), sample.wz(), minY, maxY);
+                heightSamples++;
+                totalHeightDiff += Math.abs(predY - sample.surfaceY());
             }
         }
 
@@ -214,6 +244,59 @@ public final class SeedVerifier {
         return new VerificationResult(
                 true, biomeSamples, biomeMatches, heightSamples, meanDiff, terrainMatched, summary
         );
+    }
+
+    /**
+     * Verifies {@code candidateSeed} against currently loaded chunks in {@link ClientLevel}
+     * around {@code centerPos} by comparing both 3D biomes and NoiseRouter surface terrain heights.
+     */
+    public static VerificationResult verifyAgainstClientLevel(
+            ClientLevel level,
+            BlockPos centerPos,
+            long candidateSeed,
+            DimensionWorldgen worldgen
+    ) {
+        List<ClientColumnSample> samples = snapshotClientLevel(level, centerPos, level.dimension());
+        return verifyAgainstSnapshot(samples, candidateSeed, worldgen);
+    }
+
+    private static int findClientTerrainSurfaceY(
+            LevelChunk chunk,
+            int baseX,
+            int baseZ,
+            int lx,
+            int lz,
+            int minY,
+            int maxY
+    ) {
+        int startY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, lx, lz);
+        if (startY <= minY) {
+            startY = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz);
+        }
+        if (startY <= minY) {
+            int highestFilled = chunk.getHighestFilledSectionIndex();
+            if (highestFilled < 0) {
+                return minY;
+            }
+            startY = Math.min(maxY, chunk.getSectionYFromSectionIndex(highestFilled) * 16 + 15);
+        }
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(baseX + lx, 0, baseZ + lz);
+        int top = Math.min(maxY, startY);
+        for (int wy = top; wy >= minY; wy--) {
+            pos.setY(wy);
+            BlockState state = chunk.getBlockState(pos);
+            if (state.isAir()
+                    || !state.getFluidState().isEmpty()
+                    || state.is(BlockTags.LEAVES)
+                    || state.is(BlockTags.LOGS)
+                    || state.is(BlockTags.SNOW)
+                    || state.is(BlockTags.ICE)
+                    || !state.isSolidRender()) {
+                continue;
+            }
+            return wy + 1;
+        }
+        return minY;
     }
 
     private static int estimateSurfaceY(
