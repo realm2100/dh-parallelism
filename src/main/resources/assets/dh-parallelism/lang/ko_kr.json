@@ -66,6 +66,9 @@
   "dhparallelism.config.mp_seed.tooltip": "Distant Horizons가 설치되지 않은 멀티플레이 서버에서 채팅으로 시드 입력(/dhparallelism seed <시드>)을 안내하고, 로드된 청크와 검증한 뒤 GPU로 원거리 LOD를 스트리밍합니다.",
   "dhparallelism.config.reset": "기본값으로 초기화",
   "dhparallelism.config.reset.tooltip": "모든 DH Parallelism 설정을 권장 기본값으로 되돌립니다.",
+  "dhparallelism.config.open_button": "DH Parallelism",
+  "dhparallelism.config.open_button.short": "P",
+  "dhparallelism.config.open_button.tooltip": "DH Parallelism 설정\nVulkan GPU LOD 생성, 구조물, 지형 기능 및 캐시 설정을 엽니다.",
 
   "dhparallelism.cmd.not_initialized": "[DH Parallelism] 생성기 관리자가 초기화되지 않았습니다.",
   "dhparallelism.cmd.status": "[DH Parallelism] 상태\n  활성화: %s | Vulkan GPU: %s\n  활성 차원: %s\n  %s\n  통계: %s 섹션 | %s 청크/초 | 평균 GPU %s ms | 거버너: %s\n  설정: 스로틀=%s (%s%%), 가상캐시=%s MB, 디테일0반경=%s",

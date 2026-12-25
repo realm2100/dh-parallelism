@@ -12,11 +12,19 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+import net.fabricmc.fabric.api.client.screen.v1.Screens;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.options.OptionsScreen;
 import net.minecraft.commands.arguments.StringArgument;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -59,7 +67,73 @@ public final class DhParallelismClientMod implements ClientModInitializer {
             dispatcher.register(buildClientCommandRoot("dhp"));
         });
 
-        DhParallelismMod.LOGGER.info("DH Parallelism client hooks initialized (HUD card, /dhp config, multiplayer seed gen).");
+        // Expose DH Parallelism's config screen directly in Minecraft's Options screen (next to DH's button)
+        // and inside Distant Horizons' own config screen so Mod Menu is completely optional.
+        ScreenEvents.AFTER_INIT.register(DhParallelismClientMod::attachConfigButtonToScreen);
+
+        DhParallelismMod.LOGGER.info("DH Parallelism client hooks initialized (HUD card, Options/DH UI button, /dhp config, multiplayer seed gen).");
+    }
+
+    private static void attachConfigButtonToScreen(Minecraft client, Screen screen, int scaledWidth, int scaledHeight) {
+        if (screen == null) {
+            return;
+        }
+        try {
+            if (screen instanceof OptionsScreen) {
+                List<AbstractWidget> widgets = Screens.getWidgets(screen);
+                AbstractWidget dhButton = null;
+                for (AbstractWidget w : widgets) {
+                    if (w != null
+                            && w.getWidth() == 20
+                            && w.getHeight() == 20
+                            && w.getClass().getName().equals("com.seibel.distanthorizons.common.wrappers.gui.TexturedButtonWidget")) {
+                        dhButton = w;
+                        break;
+                    }
+                }
+                Button configBtn;
+                if (dhButton != null) {
+                    int bx = dhButton.getX() + dhButton.getWidth() + 4;
+                    if (bx + 20 > scaledWidth - 4) {
+                        bx = dhButton.getX() - 24;
+                    }
+                    if (bx < 4) {
+                        bx = scaledWidth - 26;
+                    }
+                    int by = dhButton.getY();
+                    configBtn = Button.builder(
+                                    Component.translatable("dhparallelism.config.open_button.short"),
+                                    btn -> client.setScreenAndShow(new DhParallelismConfigScreen(screen)))
+                            .pos(bx, by)
+                            .size(20, 20)
+                            .tooltip(Tooltip.create(Component.translatable("dhparallelism.config.open_button.tooltip")))
+                            .build();
+                } else {
+                    configBtn = Button.builder(
+                                    Component.translatable("dhparallelism.config.open_button"),
+                                    btn -> client.setScreenAndShow(new DhParallelismConfigScreen(screen)))
+                            .pos(Math.max(4, scaledWidth - 102), 6)
+                            .size(96, 20)
+                            .tooltip(Tooltip.create(Component.translatable("dhparallelism.config.open_button.tooltip")))
+                            .build();
+                }
+                widgets.add(configBtn);
+            } else if ("com.seibel.distanthorizons.common.wrappers.gui.classicConfig.DhConfigScreen"
+                    .equals(screen.getClass().getName())) {
+                List<AbstractWidget> widgets = Screens.getWidgets(screen);
+                Button configBtn = Button.builder(
+                                Component.translatable("dhparallelism.config.open_button"),
+                                btn -> client.setScreenAndShow(new DhParallelismConfigScreen(screen)))
+                        .pos(Math.max(4, scaledWidth - 102), 6)
+                        .size(96, 20)
+                        .tooltip(Tooltip.create(Component.translatable("dhparallelism.config.open_button.tooltip")))
+                        .build();
+                widgets.add(configBtn);
+            }
+        } catch (Throwable t) {
+            DhParallelismMod.LOGGER.debug("Skipping Options/DH config button attachment on {}: {}",
+                    screen.getClass().getSimpleName(), t.getMessage());
+        }
     }
 
     private static LiteralArgumentBuilder<FabricClientCommandSource> buildClientCommandRoot(String rootName) {

@@ -1719,8 +1719,9 @@ public class VulkanLodGeneratorTest {
             assertEquals(0, disconnectedNubs, "Zero CHORUS_PLANT voxels should be disconnected default-state nubs");
             assertEquals(0, connMismatches, "Every CHORUS_PLANT voxel must match exact 6-way vanilla connectivity");
 
-            // Verify Detail 1 (blockStep=2) and Detail 2 (blockStep=4) emit zero chorus blocks
-            // (avoiding giant 2x2 / 4x4 full solid cubes where DH disables block models).
+            // Verify Detail 1 (blockStep=2) and Detail 2 (blockStep=4) emit slim, visible chorus stalks & flowers
+            // at exact root positions (so End Highlands chorus forests are visible without zooming in, while
+            // staying slender rather than filling the island with solid blocks), and Detail 3+ emits zero.
             for (int step : new int[]{2, 4}) {
                 int[] coarseSnap = new int[64 * 64 * intsPerCol];
                 pipeline.dispatchAndRead(
@@ -1728,18 +1729,57 @@ public class VulkanLodGeneratorTest {
                         (p, piecesBuf) -> writeParams(p, piecesBuf, compiled, ox, oz, step, 64, 1, 1),
                         out -> out.get(0, coarseSnap, 0, coarseSnap.length)
                 );
-                int coarseChorus = 0;
+                int coarsePlantCols = 0;
+                int coarseFlowerCols = 0;
+                int solidCols = 0;
                 for (int i = 0; i < 64 * 64; i++) {
                     int base = i * intsPerCol;
                     int rc = coarseSnap[base];
+                    boolean hasPlant = false;
+                    boolean hasFlower = false;
+                    boolean hasEndStone = false;
                     for (int r = 0; r < rc; r++) {
                         BlockState bs = blockPalette.get(coarseSnap[base + 2 + r * 2] & 0xFFFF);
+                        if (bs.is(Blocks.CHORUS_PLANT)) {
+                            hasPlant = true;
+                        } else if (bs.is(Blocks.CHORUS_FLOWER)) {
+                            hasFlower = true;
+                        } else if (bs.is(Blocks.END_STONE)) {
+                            hasEndStone = true;
+                        }
+                    }
+                    if (hasEndStone) solidCols++;
+                    if (hasPlant) coarsePlantCols++;
+                    if (hasFlower) coarseFlowerCols++;
+                }
+                System.out.printf(Locale.ROOT,
+                        "Chorus Fruit GPU Detail step=%d: plantCols=%d, flowerCols=%d, endStoneCols=%d%n",
+                        step, coarsePlantCols, coarseFlowerCols, solidCols);
+                assertTrue(coarsePlantCols > 0, "Detail step=" + step + " should emit visible chorus stalks on END_HIGHLANDS");
+                assertTrue(coarseFlowerCols > 0, "Detail step=" + step + " should emit visible chorus flower caps on END_HIGHLANDS");
+                assertTrue(coarsePlantCols < Math.max(20, solidCols / 2),
+                        "Detail step=" + step + " chorus stalks must stay slender/sparse, not blanket the island");
+            }
+            // Detail 3 (blockStep=8) must stay clean (zero chorus blocks)
+            {
+                int[] d3Snap = new int[64 * 64 * intsPerCol];
+                pipeline.dispatchAndRead(
+                        64, 1,
+                        (p, piecesBuf) -> writeParams(p, piecesBuf, compiled, ox, oz, 8, 64, 1, 1),
+                        out -> out.get(0, d3Snap, 0, d3Snap.length)
+                );
+                int d3Chorus = 0;
+                for (int i = 0; i < 64 * 64; i++) {
+                    int base = i * intsPerCol;
+                    int rc = d3Snap[base];
+                    for (int r = 0; r < rc; r++) {
+                        BlockState bs = blockPalette.get(d3Snap[base + 2 + r * 2] & 0xFFFF);
                         if (bs.is(Blocks.CHORUS_PLANT) || bs.is(Blocks.CHORUS_FLOWER)) {
-                            coarseChorus++;
+                            d3Chorus++;
                         }
                     }
                 }
-                assertEquals(0, coarseChorus, "Detail step=" + step + " must not emit giant full-cube chorus blocks");
+                assertEquals(0, d3Chorus, "Detail 3 (blockStep=8) should omit fine chorus plants");
             }
         } finally {
             MemoryUtil.memFree(spirv);

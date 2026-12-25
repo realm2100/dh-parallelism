@@ -2128,15 +2128,10 @@ public final class DeterministicFeatureCompiler {
                         return true;
                     }
 
-                    void chorusStampVoxel(
-                        int vx, int vRelY, int vz, bool isFlower,
-                        int wgOriginX, int wgOriginZ
-                    ) {
+                    void chorusStampCell(int gx, int gz, int vRelY, bool isFlower) {
                         if (vRelY < 0 || vRelY >= WORLD_HEIGHT) {
                             return;
                         }
-                        int gx = vx - wgOriginX;
-                        int gz = vz - wgOriginZ;
                         if (gx < -1 || gx > 8 || gz < -1 || gz > 8) {
                             return;
                         }
@@ -2169,6 +2164,13 @@ public final class DeterministicFeatureCompiler {
                                 s_chorusPlantMask[cIdx] |= m;
                             }
                         }
+                    }
+
+                    void chorusStampVoxel(
+                        int vx, int vRelY, int vz, bool isFlower,
+                        int wgOriginX, int wgOriginZ
+                    ) {
+                        chorusStampCell(vx - wgOriginX, vz - wgOriginZ, vRelY, isFlower);
                     }
 
                     int evalChorusSurfaceY(
@@ -2232,16 +2234,50 @@ public final class DeterministicFeatureCompiler {
                         return 0;
                     }
 
+                    void chorusStampCoarseFlowerTip(
+                        int rootX, int rootRelY, int rootZ,
+                        int fx, int fy, int fz,
+                        int wgOriginX, int wgOriginZ,
+                        int rootGx, int rootGz,
+                        inout int rootStemTop
+                    ) {
+                        int gx = floorDiv(rootX + fx - wgOriginX, 2);
+                        int gz = floorDiv(rootZ + fz - wgOriginZ, 2);
+                        if (gx < 0 || gx >= 8 || gz < 0 || gz >= 8) {
+                            return;
+                        }
+                        if (gx == rootGx && gz == rootGz) {
+                            rootStemTop = max(rootStemTop, fy);
+                            chorusStampCell(gx, gz, rootRelY + fy, true);
+                        } else if (abs(gx - rootGx) <= 2 && abs(gz - rootGz) <= 2) {
+                            // Slim upper fork tip (2-block stem + flower cap) so Detail 1 keeps the iconic
+                            // branching chorus silhouette without fusing into solid 2x2 ground-to-sky blocks.
+                            int armBot = max(2, fy - 2);
+                            for (int ay = armBot; ay < fy; ay++) {
+                                chorusStampCell(gx, gz, rootRelY + ay, false);
+                            }
+                            chorusStampCell(gx, gz, rootRelY + fy, true);
+                        }
+                    }
+
                     void growChorusPlantExact(
                         int rootX, int rootRelY, int rootZ,
                         inout XoroRng r,
-                        int wgOriginX, int wgOriginZ
+                        int wgOriginX, int wgOriginZ,
+                        int blockStep
                     ) {
                         for (int i = 0; i < 169; i++) {
                             s_chorusGrid[i] = 0u;
                         }
                         chorusGridSet(0, 0, 0);
-                        chorusStampVoxel(rootX, rootRelY, rootZ, false, wgOriginX, wgOriginZ);
+                        bool exactD0 = (blockStep == 1);
+                        int rootGx = exactD0 ? (rootX - wgOriginX) : floorDiv(rootX - wgOriginX, blockStep);
+                        int rootGz = exactD0 ? (rootZ - wgOriginZ) : floorDiv(rootZ - wgOriginZ, blockStep);
+                        int maxPlantH = 0;
+                        int rootStemTop = 0;
+                        if (exactD0) {
+                            chorusStampVoxel(rootX, rootRelY, rootZ, false, wgOriginX, wgOriginZ);
+                        }
 
                         ChorusFrame stack[5];
                         int sp = 0;
@@ -2265,7 +2301,13 @@ public final class DeterministicFeatureCompiler {
                                         break;
                                     }
                                     chorusGridSet(curX, py, curZ);
-                                    chorusStampVoxel(rootX + curX, rootRelY + py, rootZ + curZ, false, wgOriginX, wgOriginZ);
+                                    maxPlantH = max(maxPlantH, py);
+                                    if (curX == 0 && curZ == 0) {
+                                        rootStemTop = max(rootStemTop, py);
+                                    }
+                                    if (exactD0) {
+                                        chorusStampVoxel(rootX + curX, rootRelY + py, rootZ + curZ, false, wgOriginX, wgOriginZ);
+                                    }
                                 }
                                 if (!blocked) {
                                     if (curDepth < 4) {
@@ -2275,7 +2317,14 @@ public final class DeterministicFeatureCompiler {
                                             sp++;
                                         }
                                     } else {
-                                        chorusStampVoxel(rootX + curX, rootRelY + curY + h, rootZ + curZ, true, wgOriginX, wgOriginZ);
+                                        int fy = curY + h;
+                                        maxPlantH = max(maxPlantH, fy);
+                                        if (exactD0) {
+                                            chorusStampVoxel(rootX + curX, rootRelY + fy, rootZ + curZ, true, wgOriginX, wgOriginZ);
+                                        } else if (blockStep == 2) {
+                                            chorusStampCoarseFlowerTip(rootX, rootRelY, rootZ, curX, fy, curZ,
+                                                    wgOriginX, wgOriginZ, rootGx, rootGz, rootStemTop);
+                                        }
                                     }
                                 }
                             } else {
@@ -2296,7 +2345,10 @@ public final class DeterministicFeatureCompiler {
                                             && chorusAllNeighborsEmpty(nx, ny, nz, oppDir)) {
                                         stack[topIdx].branched = true;
                                         chorusGridSet(nx, ny, nz);
-                                        chorusStampVoxel(rootX + nx, rootRelY + ny, rootZ + nz, false, wgOriginX, wgOriginZ);
+                                        maxPlantH = max(maxPlantH, ny);
+                                        if (exactD0) {
+                                            chorusStampVoxel(rootX + nx, rootRelY + ny, rootZ + nz, false, wgOriginX, wgOriginZ);
+                                        }
                                         curX = nx;
                                         curY = ny;
                                         curZ = nz;
@@ -2305,14 +2357,40 @@ public final class DeterministicFeatureCompiler {
                                     }
                                 } else {
                                     if (!stack[topIdx].branched) {
-                                        chorusStampVoxel(
-                                                rootX + stack[topIdx].lx,
-                                                rootRelY + stack[topIdx].ly + stack[topIdx].height,
-                                                rootZ + stack[topIdx].lz,
-                                                true, wgOriginX, wgOriginZ);
+                                        int fx = stack[topIdx].lx;
+                                        int fy = stack[topIdx].ly + stack[topIdx].height;
+                                        int fz = stack[topIdx].lz;
+                                        maxPlantH = max(maxPlantH, fy);
+                                        if (exactD0) {
+                                            chorusStampVoxel(rootX + fx, rootRelY + fy, rootZ + fz, true, wgOriginX, wgOriginZ);
+                                        } else if (blockStep == 2) {
+                                            chorusStampCoarseFlowerTip(rootX, rootRelY, rootZ, fx, fy, fz,
+                                                    wgOriginX, wgOriginZ, rootGx, rootGz, rootStemTop);
+                                        }
                                     }
                                     sp--;
                                 }
+                            }
+                        }
+
+                        // Coarse LOD root stalk emission (Detail 1 = slim stalk + forked flower tips,
+                        // Detail 2 = single slender vertical stalk + flower cap for tall plants).
+                        if (!exactD0 && maxPlantH >= 3 && rootGx >= 0 && rootGx < 8 && rootGz >= 0 && rootGz < 8) {
+                            if (blockStep == 2) {
+                                int stalkTop = max(rootStemTop, min(maxPlantH - 1, 6));
+                                for (int sy = 0; sy <= stalkTop; sy++) {
+                                    chorusStampCell(rootGx, rootGz, rootRelY + sy, false);
+                                }
+                                if (stalkTop >= maxPlantH - 1) {
+                                    chorusStampCell(rootGx, rootGz, rootRelY + maxPlantH, true);
+                                }
+                            } else if (blockStep == 4 && maxPlantH >= 8) {
+                                int flowerBot = max(2, maxPlantH - 1);
+                                for (int sy = 0; sy < flowerBot; sy++) {
+                                    chorusStampCell(rootGx, rootGz, rootRelY + sy, false);
+                                }
+                                chorusStampCell(rootGx, rootGz, rootRelY + flowerBot, true);
+                                chorusStampCell(rootGx, rootGz, rootRelY + maxPlantH, true);
                             }
                         }
                     }
@@ -2322,16 +2400,15 @@ public final class DeterministicFeatureCompiler {
                         int blockStep, int localIdx, bool allowTrees,
                         int tilePieceStart, int tilePieceCount, bool allowEndCities
                     ) {
-                        // Detail 0 only: DH 3.5.0 only draws block models at Detail 0; emitting chorus at Detail 1+
-                        // renders colliding non-full chorus blocks as giant 2x2/4x4 solid cubes.
-                        if (!allowTrees || blockStep != 1 || s_wgChorusMask == 0u) {
+                        if (!allowTrees || blockStep > 4 || s_wgChorusMask == 0u) {
                             return;
                         }
-                        // Pad by 9 blocks so the 1-voxel halo (-1..8) around the 8x8 workgroup receives
-                        // all neighboring chorus voxels for seamless 6-way connection states across workgroups.
-                        int chorusPad = 9;
-                        int wgMaxX = wgOriginX + 7;
-                        int wgMaxZ = wgOriginZ + 7;
+                        // Detail 0 pads by 9 blocks so the 1-voxel halo (-1..8) receives all neighboring
+                        // chorus voxels for seamless 6-way connection states across workgroups.
+                        // Detail 1 (16x16 = 1 chunk) and Detail 2 (32x32 = 4 chunks) need zero halo probes.
+                        int chorusPad = (blockStep == 1) ? 9 : 0;
+                        int wgMaxX = wgOriginX + 7 * blockStep;
+                        int wgMaxZ = wgOriginZ + 7 * blockStep;
                         int minCx = floorDiv(wgOriginX - chorusPad, 16);
                         int maxCx = floorDiv(wgMaxX + chorusPad, 16);
                         int minCz = floorDiv(wgOriginZ - chorusPad, 16);
@@ -2363,14 +2440,21 @@ public final class DeterministicFeatureCompiler {
                                     for (int k = 0; k < cnt; k++) {
                                         int rx = cx * 16 + wgrNextIntBound(r, 16);
                                         int rz = cz * 16 + wgrNextIntBound(r, 16);
-                                        // Last root in chunk needs no RNG continuation: skip if out of max plant reach (7+1)
-                                        if (k == cnt - 1 && (rx < wgOriginX - 8 || rx > wgOriginX + 15
+                                        // Last root in chunk needs no RNG continuation: skip if out of max plant reach
+                                        if (blockStep == 1 && k == cnt - 1 && (rx < wgOriginX - 8 || rx > wgOriginX + 15
                                                 || rz < wgOriginZ - 8 || rz > wgOriginZ + 15)) {
                                             break;
                                         }
                                         uint rootBiome = 0u;
                                         int ry = 0;
-                                        if (rx >= wgOriginX && rx < wgOriginX + 8 && rz >= wgOriginZ && rz < wgOriginZ + 8) {
+                                        if (blockStep > 1) {
+                                            int gx = floorDiv(rx - wgOriginX, blockStep);
+                                            int gz = floorDiv(rz - wgOriginZ, blockStep);
+                                            if (gx >= 0 && gx < 8 && gz >= 0 && gz < 8) {
+                                                rootBiome = s_topMeta[gx][gz] & 0xFFFFu;
+                                                ry = s_topY[gx][gz];
+                                            }
+                                        } else if (rx >= wgOriginX && rx < wgOriginX + 8 && rz >= wgOriginZ && rz < wgOriginZ + 8) {
                                             int gx = rx - wgOriginX;
                                             int gz = rz - wgOriginZ;
                                             rootBiome = s_topMeta[gx][gz] & 0xFFFFu;
@@ -2454,7 +2538,7 @@ public final class DeterministicFeatureCompiler {
                                             continue;
                                         }
                                         if (localIdx == 0) {
-                                            growChorusPlantExact(rx, ry, rz, r, wgOriginX, wgOriginZ);
+                                            growChorusPlantExact(rx, ry, rz, r, wgOriginX, wgOriginZ, blockStep);
                                             s_chorusRng = uvec4(r.lo.x, r.lo.y, r.hi.x, r.hi.y);
                                         }
                                         barrier();

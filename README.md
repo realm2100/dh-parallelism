@@ -12,7 +12,7 @@ Instead of grinding CPU cores for hours and filling gigabytes of SQLite files fo
 - **Seed-Accurate GPU Landmarks & Structures (All 3 Dimensions)**: Compiles live structure templates and procedural bakes into compact 4-level mipmapped VRAM voxel atlases (`~1.79 MB` total across all 3 dimensions) with zero extra workgroup shared memory:
   - **Overworld** (`354` templates, `~695 KB` VRAM): Villages, Ocean Monuments, Woodland Mansions, Desert Pyramids, Jungle Temples, Pillager Outposts.
   - **The Nether** (`174` templates, `~1,042 KB` VRAM): Exact Nether Fortresses & Bastion Remnants.
-  - **The End** (`20` templates, `~50 KB` VRAM): Exact End Cities & floating End Ships (`100.00%` Detail-0 voxel parity) + bit-exact `Xoroshiro128++` Chorus Fruit.
+  - **The End** (`20` templates, `~50 KB` VRAM): Exact End Cities & floating End Ships (`100.00%` Detail-0 voxel parity) + bit-exact `Xoroshiro128++` Chorus Fruit at Detail 0 and slender root-aligned Chorus forests across Detail 1 (`2×2`) & Detail 2 (`4×4`).
 - **Deterministic Vanilla-Matched Features, Lakes & Ravines**:
   - Bit-exact 64-bit GPU `Xoroshiro128++` / `LegacyRandomSource` compilation of live Minecraft 26.4 `PlacedFeature`s: biome trees (Oak, Fancy Oak, Birch, Spruce, Pine, Mega Spruce/Jungle, Acacia, Dark/Pale Oak, Cherry, Mangrove, Swamp Oak with vines, Giant Mushrooms, Nether Fungi), Frozen Ocean `SurfaceExtensions` + `IcebergFeature` icebergs, Ice Spikes, seabed/river disks, surface foliage, seagrass & kelp.
   - Deterministic surface lava lakes (with 8-point lower-basin rim validation rejecting hillside false positives) and Basalt Deltas lava/magma puddles.
@@ -22,7 +22,7 @@ Instead of grinding CPU cores for hours and filling gigabytes of SQLite files fo
   - Automatic AIMD **Frame-Time Governor** auto-calibrates your baseline frame time (including VSync/FPS-capped displays), backs off smoothly during render spikes, and boosts while paused/idle—paired with `SMOOTH` / `BALANCED` / `FAST` / `UNLIMITED` presets.
 - **Zoom-Safe Lazy Detail-0 Gating**: Keeps distant LODs at fast Detail 1+ until within `lazyDetail0RadiusChunks` (default `16` ch) or inspected inside a spyglass / zoom cone, without letting empty ungenerated children hide already-rendered coarse LODs.
 - **Multiplayer Seed Mode (No Server DH Required)**: Join any server without Distant Horizons installed, run `/dhp seed <seed>` to verify against loaded client chunks (biomes & terrain heights), and stream GPU LODs client-side.
-- **In-Game Config UI, HUD Card & Localization**: Native Minecraft 26.4 configuration screen via Mod Menu or `/dhp config`, auto-fading top-right compile/streaming progress HUD card, and full English (`en_us`) & Korean (`ko_kr`) localization.
+- **In-Game Config UI, HUD Card & Localization**: Native Minecraft 26.4 configuration screen accessible directly from **Options** (next to Distant Horizons' button), **Distant Horizons' config screen**, `/dhp config`, or Mod Menu (no Mod Menu required), plus an auto-fading top-right compile/streaming progress HUD card and full English (`en_us`) & Korean (`ko_kr`) localization.
 
 ---
 
@@ -63,17 +63,21 @@ Subsequent world loads hit the SHA-256 atomic on-disk SPIR-V and Vulkan pipeline
 
 ## Vanilla Parity Metrics
 
-Verified automatically across **44 hardware Vulkan & unit tests** (`VulkanLodGeneratorTest`, `LandmarkStructureTest`, `SurfaceLakesAndCarversTest`, `VirtualLodCacheTest`, `VisualParityAndShutdownTest`, `FrameTimeGovernorTest`) against Mojang's live MC 26.4 `RandomState`, `NoiseRouter`, and structure generators:
+Verified automatically across **52 hardware Vulkan & unit tests** (`VanillaParityScorecardTest`, `VulkanLodGeneratorTest`, `LandmarkStructureTest`, `SurfaceLakesAndCarversTest`, `VirtualLodCacheTest`, `VisualParityAndShutdownTest`, `FrameTimeGovernorTest`) against Mojang's live MC 26.4 `NoiseChunk`, `ChunkTerrainBuilder`, `Biome`, `CanyonWorldCarver`, and `StructureSet` generators:
 
 | Worldgen Component | Measured Parity |
 | :--- | :--- |
-| **3D Biome Classification** (`Climate.RTree` / End) | **`100.00%` exact** quart-snapped `4×4×4` biomes |
-| **Terrain Shape — Near Spawn** `(0, 0)` | **`0.17` blocks** mean abs error (`63/64` within 4 blocks) |
-| **Terrain Shape — Far Coords** `(100k, -250k)` | **`0.02` blocks** mean abs error, `max 1` block (`64/64` within 4) |
-| **Terrain Shape — Far Horizon** (Detail 8 & 12) | **`1.08` blocks** (D8) / **`1.38` blocks** (D12) mean abs error |
-| **End Cities & Floating Ships** | **`100.00%` layout parity** (32 cities / 1,406 pieces / 15 ships), **`26,239 / 26,239` (100.000%)** D0 voxel parity |
-| **End Chorus Fruit** | **`25 / 25` (`100.00%`)** bit-exact D0 voxel parity |
-| **Nether Fortresses** | **`100.00%` exact** thread-safe layout parity (24 fortresses / 2,909 pieces) |
+| **3D Biome Classification** (Overworld / Nether / End) | **`100.00%` exact** quart-snapped `4×4×4` biomes across all 3 dimensions (`0 → 10M` blocks & 4 seeds) |
+| **Overworld Multi-Biome Terrain** (8 biomes, `2,048` cols) | **`0.06` blocks** mean abs error (**97.1% exact**, `98.8% ≤ 1`, `99.8% ≤ 4`, `P95 = 0`) |
+| **Overworld Surface Materials & Water** | **`98.3%` exact top block** (`98.4%` material), **`99.8%` water mask** |
+| **Extreme Coordinate Drift** (`0 → 10,000,000` blocks) | **`0.42` blocks** mean error at `10M` blocks (`0.00` at `100k`, `0.02` at `1M`, `100.0%` biomes) |
+| **Nether 3D Voxels, Cavities & Lava Sea** (All 5 biomes) | **`99.82%` 3D voxel agreement**, **`99.7%` cavity IoU**, **`100.0%` lava sea**, `96.5%` exposed floor material |
+| **The End 3D Islands** (All 5 biomes) | **`99.77%` 3D voxel agreement**, **`97.57%` island IoU**, **`0.08` blocks** mean height error |
+| **Snow, Sea Ice & Frozen Ocean Icebergs** | **`100.0%` snow (F1=100%, 0 dry leaks)**, **`100.0%` sea ice**, **`100.0%` `SurfaceExtensions` iceberg recall (`0.00` blk err)** |
+| **Surface Ravine Carver** (vs. `CanyonWorldCarver`) | **`90.1%` carved surface IoU** (`99%` precision / `91%` recall) |
+| **Landmarks & Structures** (All 9 families, 3 dims) | **`100.00%` (`441/441`)** region chunk parity; **`100.00%`** End City (`26,239/26,239` D0 voxels) & Nether Fortress piece layouts |
+| **End Chorus Fruit** | **`25 / 25` (`100.00%`)** bit-exact D0 voxels + slender root-aligned D1 (`2×2`) & D2 (`4×4`) stalks |
+| **Cross-Detail LOD Consistency** (`D1–D4` vs. `D0`) | **`0.76–0.93` blocks** mean height error, `98.8–100.0%` biome, `100.0%` water |
 | **Virtual LOD LZ4 Round-Trip** | **`100%` bit-exact** RLE decompression (`~5.2×` compression, `~34.4 KB` / section) |
 
 ---
@@ -155,10 +159,10 @@ Configure everything in-game via **Mods → DH Parallelism → Configure** or `/
 ./gradlew build
 ```
 
-Run the full 44-test unit + Vulkan hardware suite:
+Run the full 52-test unit + Vulkan hardware suite (or `--tests com.dhparallelism.VanillaParityScorecardTest` for the standalone parity scorecard):
 
 ```bash
 ./gradlew test
 ```
 
-The built mod JAR is placed in `build/libs/dh-parallelism-4.0.0-dev1.jar`.
+The built mod JAR is placed in `build/libs/dh-parallelism-4.0.0-dev2.jar`.

@@ -2687,8 +2687,8 @@ public final class WorldShaderAssembler {
                             int spanH = sTop - sBot;
 
                             bool fastBuriedCap = IS_LOD_SHADER && HAS_SKYLIGHT && !HAS_CEILING && isInteriorWg
-                                    && (spanCount == 1) && !wgHasLakes;
-                            int maxCapForSpan = (s == spanCount - 1) ? ((colMaxDrop >= 6) ? 14 : 6) : 2;
+                                    && (spanCount == 1) && (sBot == 0) && !wgHasLakes;
+                            int maxCapForSpan = (s == spanCount - 1) ? ((colMaxDrop >= 6) ? 14 : 6) : 4;
                             int minLakeCap = (wgHasLakes && s == spanCount - 1) ? 4 : 1;
                             int capDepth = fastBuriedCap
                                     ? min(spanH, clamp(colMaxDrop + 1, 1, maxCapForSpan))
@@ -2718,13 +2718,23 @@ public final class WorldShaderAssembler {
                                     sampleRel = -1;
                                 } else {
                                     int zeroRel = clamp(-MIN_Y, sBot, remTop);
-                                    int bedrockTop = min(remTop, sBot + 1);
-                                    if (remTop > zeroRel) {
+                                    int botSingleTop = min(remTop, sBot + 1);
+                                    if (sBot > 0 && remTop > botSingleTop) {
+                                        // Floating overhang/slab: keep sBot as its own 1-block underside
+                                        // segment so CaveSurface.CEILING rules (stoneBelow == 1) evaluate cleanly.
+                                        if (remTop > zeroRel && zeroRel > botSingleTop) {
+                                            segBot = zeroRel;
+                                            sampleRel = (remTop + zeroRel) / 2;
+                                        } else {
+                                            segBot = botSingleTop;
+                                            sampleRel = (remTop + botSingleTop) / 2;
+                                        }
+                                    } else if (remTop > zeroRel) {
                                         segBot = zeroRel;
                                         sampleRel = (remTop + zeroRel) / 2;
-                                    } else if (remTop > bedrockTop) {
-                                        segBot = bedrockTop;
-                                        sampleRel = (remTop + bedrockTop) / 2;
+                                    } else if (remTop > botSingleTop) {
+                                        segBot = botSingleTop;
+                                        sampleRel = (remTop + botSingleTop) / 2;
                                     } else {
                                         segBot = sBot;
                                         sampleRel = sBot;
@@ -2781,15 +2791,13 @@ public final class WorldShaderAssembler {
                     """);
         if (hasDetChorus) {
             sb.append("""
-                        if (blockStep == 1) {
-                            if (localIdx == 0) {
-                                s_wgChorusMask = 0u;
-                            }
-                            for (int ci = localIdx; ci < 100; ci += 64) {
-                                s_chorusPlantMask[ci] = 0u;
-                                s_chorusFlowerMask[ci] = 0u;
-                                s_chorusColBaseY[ci] = -1;
-                            }
+                        if (localIdx == 0) {
+                            s_wgChorusMask = 0u;
+                        }
+                        for (int ci = localIdx; ci < 100; ci += 64) {
+                            s_chorusPlantMask[ci] = 0u;
+                            s_chorusFlowerMask[ci] = 0u;
+                            s_chorusColBaseY[ci] = -1;
                         }
                     """);
         }
@@ -2804,21 +2812,19 @@ public final class WorldShaderAssembler {
                             uint dMask = getBiomeDetDiskMask(wgTopB);
                             if (bMask != 0u) atomicOr(s_wgBergMask, bMask);
                             if (dMask != 0u) atomicOr(s_wgDiskMask, dMask);
+                    """);
+        if (hasDetChorus) {
+            sb.append("""
+                            uint cMask = getBiomeDetChorusMask(wgTopB) | getBiomeDetChorusMask(wgSkyB);
+                            if (cMask != 0u) atomicOr(s_wgChorusMask, cMask);
+                    """);
+        }
+        sb.append("""
                             if (blockStep <= 2) {
                                 uint sMask = getBiomeDetSpikeMask(wgTopB);
                                 uint tMask = getBiomeDetTreeMask(wgTopB);
                                 if (sMask != 0u) atomicOr(s_wgSpikeMask, sMask);
                                 if (tMask != 0u) atomicOr(s_wgTreeMask, tMask);
-                    """);
-        if (hasDetChorus) {
-            sb.append("""
-                                if (blockStep == 1) {
-                                    uint cMask = getBiomeDetChorusMask(wgTopB) | getBiomeDetChorusMask(wgSkyB);
-                                    if (cMask != 0u) atomicOr(s_wgChorusMask, cMask);
-                                }
-                    """);
-        }
-        sb.append("""
                             }
                         }
                         barrier();
@@ -2845,10 +2851,8 @@ public final class WorldShaderAssembler {
                             if (pcMask != 0u) atomicOr(s_wgChorusMask, pcMask);
                         }
                         barrier();
-                        if (blockStep == 1) {
-                            populateDeterministicChorus(wgOriginX, wgOriginZ, g_originX, g_originZ,
-                                    1, localIdx, enableTreesWg, tilePieceStart, tilePieceCount, enableEndCitiesWg);
-                        }
+                        populateDeterministicChorus(wgOriginX, wgOriginZ, g_originX, g_originZ,
+                                blockStep, localIdx, enableTreesWg, tilePieceStart, tilePieceCount, enableEndCitiesWg);
                     """);
         }
         sb.append("""
@@ -2915,9 +2919,9 @@ public final class WorldShaderAssembler {
             if (hasDetChorus) {
                 sb.append("""
                         int chorusCenterIdx = (lidY + 1) * 10 + (lidX + 1);
-                        uint cPlantM = (IS_LOD_SHADER && blockStep == 1) ? s_chorusPlantMask[chorusCenterIdx] : 0u;
-                        uint cFlowerM = (IS_LOD_SHADER && blockStep == 1) ? s_chorusFlowerMask[chorusCenterIdx] : 0u;
-                        int cBaseY = (IS_LOD_SHADER && blockStep == 1) ? s_chorusColBaseY[chorusCenterIdx] : 0;
+                        uint cPlantM = (IS_LOD_SHADER && blockStep <= 4) ? s_chorusPlantMask[chorusCenterIdx] : 0u;
+                        uint cFlowerM = (IS_LOD_SHADER && blockStep <= 4) ? s_chorusFlowerMask[chorusCenterIdx] : 0u;
+                        int cBaseY = (IS_LOD_SHADER && blockStep <= 4) ? s_chorusColBaseY[chorusCenterIdx] : 0;
                         bool hasDetChorusCol = (cPlantM != 0u || cFlowerM != 0u);
                         bool topTerrainIsChorusSoil = (spanCount > 0 && spanSegEnd[spanCount - 1] > spanSegStart[spanCount - 1]
                                 && allSegBlk[spanSegStart[spanCount - 1]] == BLOCK_CHORUS_SOIL);
@@ -3049,16 +3053,20 @@ public final class WorldShaderAssembler {
                                         if ((cFlowerM & cm) != 0u) {
                                             blk = BLOCK_CHORUS_FLOWER;
                                         } else if ((cPlantM & cm) != 0u) {
-                                            uint conn = 0u;
-                                            if (chorusHasAt(lidX, lidY - 1, relY)) conn |= 1u;  // NORTH
-                                            if (chorusHasAt(lidX + 1, lidY, relY)) conn |= 2u;  // EAST
-                                            if (chorusHasAt(lidX, lidY + 1, relY)) conn |= 4u;  // SOUTH
-                                            if (chorusHasAt(lidX - 1, lidY, relY)) conn |= 8u;  // WEST
-                                            if (chorusHasAt(lidX, lidY, relY + 1)) conn |= 16u; // UP
-                                            if (chorusHasAt(lidX, lidY, relY - 1) || (relY == terrainTop && topTerrainIsChorusSoil)) {
-                                                conn |= 32u; // DOWN
+                                            if (blockStep == 1) {
+                                                uint conn = 0u;
+                                                if (chorusHasAt(lidX, lidY - 1, relY)) conn |= 1u;  // NORTH
+                                                if (chorusHasAt(lidX + 1, lidY, relY)) conn |= 2u;  // EAST
+                                                if (chorusHasAt(lidX, lidY + 1, relY)) conn |= 4u;  // SOUTH
+                                                if (chorusHasAt(lidX - 1, lidY, relY)) conn |= 8u;  // WEST
+                                                if (chorusHasAt(lidX, lidY, relY + 1)) conn |= 16u; // UP
+                                                if (chorusHasAt(lidX, lidY, relY - 1) || (relY == terrainTop && topTerrainIsChorusSoil)) {
+                                                    conn |= 32u; // DOWN
+                                                }
+                                                blk = BLOCK_CHORUS_PLANT_STATES[conn];
+                                            } else {
+                                                blk = BLOCK_CHORUS_PLANT;
                                             }
-                                            blk = BLOCK_CHORUS_PLANT_STATES[conn];
                                         }
                                     }
                                 }

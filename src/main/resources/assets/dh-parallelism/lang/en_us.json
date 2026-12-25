@@ -66,6 +66,9 @@
   "dhparallelism.config.mp_seed.tooltip": "On multiplayer servers without Distant Horizons installed, prompts in chat for the world seed (/dhparallelism seed <seed>), verifies it against loaded chunks, and streams distant LODs on your GPU.",
   "dhparallelism.config.reset": "Reset Defaults",
   "dhparallelism.config.reset.tooltip": "Restore all DH Parallelism settings to recommended defaults.",
+  "dhparallelism.config.open_button": "DH Parallelism",
+  "dhparallelism.config.open_button.short": "P",
+  "dhparallelism.config.open_button.tooltip": "DH Parallelism Configuration\nConfigure Vulkan GPU LOD generation, structures, features, and cache settings.",
 
   "dhparallelism.cmd.not_initialized": "[DH Parallelism] Generator manager is not initialized.",
   "dhparallelism.cmd.status": "[DH Parallelism] Status\n  Enabled: %s | Vulkan GPU: %s\n  Active dimensions: %s\n  %s\n  Telemetry: %s sections | %s ch/s | avg GPU %s ms | Governor: %s\n  Config: throttle=%s (%s%%), virtualCache=%s MB, detail0Radius=%s",
