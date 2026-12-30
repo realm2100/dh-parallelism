@@ -1980,6 +1980,53 @@ public class VulkanLodGeneratorTest {
         }
     }
 
+    @Test
+    void testUltraCoarseDetailLevelsUpTo20() throws Exception {
+        assertEquals(20, DhParallelismConfig.MAX_SUPPORTED_DETAIL_LEVEL);
+
+        var noiseSettingsLookup = lookup.lookupOrThrow(Registries.NOISE_SETTINGS);
+        var noiseLookup = lookup.lookupOrThrow(Registries.NOISE);
+        var biomePresetLookup = lookup.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
+
+        NoiseGeneratorSettings settings = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
+        RandomState randomState = RandomState.createForTesting(noiseLookup, TEST_SEED, settings);
+        BiomeSource biomeSource = MultiNoiseBiomeSource.createFromPreset(
+                biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
+
+        DhParallelismConfig cfg = new DhParallelismConfig();
+        WorldShaderAssembler.CompiledDimensionShader compiled = WorldShaderAssembler.assemble(
+                settings, randomState, biomeSource, true, false, cfg);
+        ByteBuffer spirv = GlslToSpirvCompiler.compileComputeShader(compiled.glslSource(), "overworld_ultra_coarse.comp");
+
+        try (VulkanComputePipeline pipe = new VulkanComputePipeline(
+                vulkan, spirv,
+                compiled.noiseTable().buildPermTableArray(),
+                compiled.biomes().rTreeBufferData(),
+                compiled.materials().clayBandBlockIds(),
+                compiled.structureAtlasData(),
+                compiled.maxStructurePieceInts(),
+                2, 64, 1, compiled.maxRunsPerColumn(), compiled.paramsBufferInts()
+        )) {
+            // Detail 16 (blockStep = 65,536 -> 4,194,304-block section) & Detail 20 (blockStep = 1,048,576 -> 67M-block section)
+            int[] testDetails = {16, 20};
+            com.dhparallelism.stats.GenerationMetrics metrics = new com.dhparallelism.stats.GenerationMetrics();
+            for (int d : testDetails) {
+                int step = 1 << d;
+                int origin = -(32 * step); // center around world origin (0, 0)
+                verifyDimensionOutput(
+                        "Overworld-Detail" + d,
+                        pipe, compiled, randomState, settings,
+                        origin, origin, step, 64, false);
+                metrics.recordSection(64, d, 5_000_000L, 1_000_000L);
+            }
+            assertTrue(metrics.getTotalChunksEquivalent() > 0L,
+                    "Detail 16/20 metrics chunk counter must not overflow long");
+            assertEquals(2L, metrics.getTotalSections());
+        } finally {
+            org.lwjgl.system.MemoryUtil.memFree(spirv);
+        }
+    }
+
     private static void simulateVanillaChorusPlant(
             Map<net.minecraft.core.BlockPos, BlockState> world,
             net.minecraft.core.BlockPos root,

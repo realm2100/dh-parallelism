@@ -76,9 +76,9 @@ public final class VulkanComputeContext implements AutoCloseable {
             VkApplicationInfo appInfo = VkApplicationInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_APPLICATION_INFO)
                     .pApplicationName(stack.UTF8("DH Parallelism"))
-                    .applicationVersion(VK_MAKE_VERSION(2, 3, 0))
+                    .applicationVersion(VK_MAKE_VERSION(4, 0, 0))
                     .pEngineName(stack.UTF8("DH Parallelism Compute"))
-                    .engineVersion(VK_MAKE_VERSION(2, 3, 0))
+                    .engineVersion(VK_MAKE_VERSION(4, 0, 0))
                     .apiVersion(VK_API_VERSION_1_1);
 
             VkInstanceCreateInfo createInfo = VkInstanceCreateInfo.calloc(stack)

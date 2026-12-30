@@ -2,6 +2,8 @@ package com.dhparallelism.mixin.client;
 
 import com.dhparallelism.client.LodRenderSectionEmptyState;
 import com.dhparallelism.generator.VirtualLodService;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.seibel.distanthorizons.api.interfaces.render.renderDef.AbstractDhApiRenderDefinition;
 import com.seibel.distanthorizons.api.enums.rendering.EDhApiTerrainVertexFormat;
 import com.seibel.distanthorizons.core.dataObjects.render.ColumnRenderSource;
@@ -56,33 +58,33 @@ public class LodRenderSectionMixin implements LodRenderSectionEmptyState {
     @Unique
     private boolean dhParallelism$neighborhoodPinned;
 
-    @Inject(
-            method = "getAndBuildRenderData()Lcom/seibel/distanthorizons/core/dataObjects/render/bufferBuilding/LodQuadBuilder;",
-            at = @At("HEAD")
+    @WrapMethod(
+            method = "getAndBuildRenderData()Lcom/seibel/distanthorizons/core/dataObjects/render/bufferBuilding/LodQuadBuilder;"
     )
-    private void dhParallelism$pinVirtualNeighborhoodBeforeMesh(CallbackInfoReturnable<LodQuadBuilder> cir) {
+    private LodQuadBuilder dhParallelism$pinAndPrefetchVirtualNeighborhood(Operation<LodQuadBuilder> original) {
+        boolean pinnedHere = false;
         VirtualLodService service = VirtualLodService.getInstance();
-        if (service != null && service.isVirtualStreamingActiveForProvider(this.fullDataSourceProvider)) {
+        if (service != null) {
             synchronized (this.dhParallelism$pinLock) {
-                if (!this.dhParallelism$neighborhoodPinned) {
-                    service.pinNeighborhood(this.fullDataSourceProvider, this.pos);
+                if (!this.dhParallelism$neighborhoodPinned
+                        && service.pinAndPrefetchNeighborhood(this.fullDataSourceProvider, this.pos)) {
                     this.dhParallelism$neighborhoodPinned = true;
+                    pinnedHere = true;
                 }
             }
         }
-    }
-
-    @Inject(
-            method = "getAndBuildRenderData()Lcom/seibel/distanthorizons/core/dataObjects/render/bufferBuilding/LodQuadBuilder;",
-            at = @At("RETURN")
-    )
-    private void dhParallelism$unpinVirtualNeighborhoodAfterMesh(CallbackInfoReturnable<LodQuadBuilder> cir) {
-        synchronized (this.dhParallelism$pinLock) {
-            if (this.dhParallelism$neighborhoodPinned) {
-                this.dhParallelism$neighborhoodPinned = false;
-                VirtualLodService service = VirtualLodService.getInstance();
-                if (service != null) {
-                    service.unpinNeighborhood(this.fullDataSourceProvider, this.pos);
+        try {
+            return original.call();
+        } finally {
+            if (pinnedHere) {
+                synchronized (this.dhParallelism$pinLock) {
+                    if (this.dhParallelism$neighborhoodPinned) {
+                        this.dhParallelism$neighborhoodPinned = false;
+                        VirtualLodService svc = VirtualLodService.getInstance();
+                        if (svc != null) {
+                            svc.unpinNeighborhood(this.fullDataSourceProvider, this.pos);
+                        }
+                    }
                 }
             }
         }

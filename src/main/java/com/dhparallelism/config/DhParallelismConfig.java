@@ -15,16 +15,22 @@ public final class DhParallelismConfig {
     private static final String FILE_NAME = "dh-parallelism.json";
 
     public static final int CURRENT_CONFIG_VERSION = 14;
-    /** Distant Horizons' own generator supports data detail levels up to 12; match it. */
-    public static final int MAX_SUPPORTED_DETAIL_LEVEL = 12;
+    /**
+     * Distant Horizons 3.5+ supports data detail levels up to 20 (section detail 26) with its
+     * native indexed vertex format, covering the entire ±30M-block world border logarithmically.
+     */
+    public static final int MAX_SUPPORTED_DETAIL_LEVEL = 20;
     /** Vertical 3D density march step in blocks before linear zero-crossing refinement. */
     public static final int VERTICAL_SAMPLE_STEP = 4;
     /** Number of concurrent Vulkan compute execution slots in the ring buffer. */
     public static final int COMPUTE_SLOTS = 8;
     /** Maximum RLE vertical layers emitted per column. */
     public static final int MAX_RUNS_PER_COLUMN = 16;
-    /** DH render distance (in chunks) above which a one-time chat warning is shown. */
-    public static final int HIGH_RENDER_DISTANCE_WARNING_CHUNKS = 512;
+    /**
+     * Safe maximum DH render distance (in chunks) while Iris shaders or another Detail-8-capped
+     * renderer is active (beyond 4,096 chunks, Detail-8 section count grows quadratically O(R^2)).
+     */
+    public static final int IRIS_SAFE_RENDER_DISTANCE_CHUNKS = 4096;
 
     /**
      * Used to migrate old config files when defaults change. Do not edit.

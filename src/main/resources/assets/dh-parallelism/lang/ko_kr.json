@@ -24,6 +24,12 @@
   "dhparallelism.config.progress_hud.tooltip": "Vulkan 셰이더 컴파일 또는 GPU LOD 스트리밍 중에 우측 상단에 자동으로 나타났다 사라지는 카드를 표시합니다.",
   "dhparallelism.config.active_gpu": "사용 중인 Vulkan GPU: %s",
   "dhparallelism.config.active_gpu.tooltip": "감지된 Vulkan 연산 장치:\n%s",
+  "dhparallelism.config.render_distance.value": "LOD 렌더 거리: %s청크",
+  "dhparallelism.config.render_distance.world_border": "LOD 렌더 거리: %s청크 (월드 경계)",
+  "dhparallelism.config.render_distance.iris_capped": "LOD 렌더 거리: %s청크 (셰이더 제한)",
+  "dhparallelism.config.render_distance.tooltip": "Distant Horizons의 LOD 렌더 거리와 직접 동기화됩니다.\nDH 기본 렌더러와 Parallelism 디테일 0..20을 사용하면 최대 %s청크(월드 경계 전체)까지 로그 스케일로 확장됩니다.\n슬라이더를 놓으면 적용됩니다.",
+  "dhparallelism.config.render_distance.tooltip.iris": "Iris 셰이더(또는 디테일 8 제한 렌더러)가 켜져 있는 동안 %s청크로 제한됩니다.\nIris는 Distant Horizons를 디테일 8로 제한하므로 그 이상에서는 VRAM/RAM 사용량이 급증합니다.\n셰이더를 끄면 최대 %s청크까지 해제됩니다.",
+  "dhparallelism.config.render_distance.tooltip.iris_clamped": "Iris 셰이더가 켜져 있는 동안 %s청크로 임시 제한되었습니다 (저장된 거리: %s청크).\n셰이더를 끄면 원래 렌더 거리로 자동 복원되며, 슬라이더를 더 낮추면 새 거리로 저장됩니다.",
 
   "dhparallelism.config.section.visual": "GPU 지표면 및 구조물 요소",
   "dhparallelism.config.trees": "3D 나무",
@@ -76,7 +82,7 @@
   "dhparallelism.cmd.toggle.off": "[DH Parallelism] GPU LOD 생성을 껐습니다.",
   "dhparallelism.cmd.virtual.cleared": "[DH Parallelism] 가상 LOD 메모리 캐시를 비웠습니다.",
 
-  "dhparallelism.mp.high_rd_warning": "[DH Parallelism] 경고: Distant Horizons 렌더 거리가 매우 높습니다 (%s청크 > %s청크). VRAM 및 가상 캐시 사용량이 증가할 수 있습니다.",
+  "dhparallelism.rd.iris_clamped": "[DH Parallelism] Iris 셰이더는 Distant Horizons를 디테일 8로 제한합니다 — 렌더 거리를 %s청크에서 %s청크로 임시 제한했습니다 (셰이더를 끄면 자동 복원됩니다).",
   "dhparallelism.mp.seed_prompt.prefix": "[DH Parallelism] ",
   "dhparallelism.mp.seed_prompt.before": "이 서버에는 Distant Horizons가 설치되어 있지 않습니다. ",
   "dhparallelism.mp.seed_prompt.hover": "클릭하여 이 서버의 월드 시드 입력",
@@ -99,8 +105,7 @@
   "dhparallelism.mp.server_has_dh": "[DH Parallelism] 이 서버에는 이미 Distant Horizons가 설치되어 있어 서버 측 DH가 LOD를 처리합니다.",
   "dhparallelism.mp.unsupported_dim": "[DH Parallelism] 클라이언트 GPU 시드 생성은 바닐라 오버월드, 네더, 엔드 차원만 지원합니다 (현재: %s).",
   "dhparallelism.mp.seed_mismatch": "[DH Parallelism] 시드가 현재 로드된 청크와 일치하지 않습니다 (%s) — 시드가 틀렸거나 서버가 커스텀 월드 생성을 사용 중입니다. 무시하고 생성하려면 '/dhparallelism seed %s force'를 실행하세요.",
-  "dhparallelism.mp.seed_verified": "[DH Parallelism] 시드 검증 완료 (%s)! %s용 Vulkan GPU LOD 생성기를 컴파일 중입니다 (DH RD: %s청크)...",
+  "dhparallelism.mp.seed_verified": "[DH Parallelism] %s의 시드가 검증 및 저장되었습니다.",
   "dhparallelism.mp.vulkan_failed": "[DH Parallelism] Vulkan 연산 GPU를 초기화할 수 없습니다 (%s). GPU 드라이버를 업데이트하거나 latest.log를 확인하세요.",
-  "dhparallelism.mp.shader_ready.virtual": "[DH Parallelism] %s에서 GPU 셰이더 준비 완료 (%s초) — 가상 LOD(무-SQLite) 스트리밍 시작!",
   "dhparallelism.mp.gen_failed": "[DH Parallelism] GPU LOD 생성기 오류 (%s). latest.log를 확인하세요."
 }

@@ -86,6 +86,7 @@ import net.minecraft.world.level.storage.LevelStorageSource;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.SoftReference;
 import java.lang.reflect.Field;
 import java.nio.IntBuffer;
 import java.nio.file.Files;
@@ -140,7 +141,7 @@ public final class LandmarkStructureCompiler {
     public static final int MASK_END_LANDMARKS = 1 << 3;
     public static final int MASK_ALL = MASK_OVERWORLD_LANDMARKS | MASK_VILLAGES | MASK_NETHER_LANDMARKS | MASK_END_LANDMARKS;
 
-    private static final int MAX_REGION_CACHE_ENTRIES = 4096;
+    private static final int MAX_REGION_CACHE_ENTRIES = 1024;
 
     private static final String[] WOODLAND_MANSION_TEMPLATES = {
             "1x1_a1", "1x1_a2", "1x1_a3", "1x1_a4", "1x1_a5",
@@ -217,7 +218,7 @@ public final class LandmarkStructureCompiler {
     }
 
     private static final Field FIELD_TEMPLATE_PALETTES = findPalettesField();
-    private static final ConcurrentHashMap<Identifier, StructureTemplate> CLASSPATH_TEMPLATE_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Identifier, SoftReference<StructureTemplate>> CLASSPATH_TEMPLATE_CACHE = new ConcurrentHashMap<>();
     private static volatile HolderLookup.Provider CACHED_VANILLA_LOOKUP;
     private static volatile StructureTemplateManager FALLBACK_TEMPLATE_MANAGER;
 
@@ -2189,7 +2190,16 @@ public final class LandmarkStructureCompiler {
             } catch (Throwable ignored) {
             }
         }
-        return CLASSPATH_TEMPLATE_CACHE.computeIfAbsent(id, LandmarkStructureCompiler::loadTemplateFromClasspath);
+        SoftReference<StructureTemplate> ref = CLASSPATH_TEMPLATE_CACHE.get(id);
+        StructureTemplate cached = ref != null ? ref.get() : null;
+        if (cached != null) {
+            return cached;
+        }
+        StructureTemplate loaded = loadTemplateFromClasspath(id);
+        if (loaded != null) {
+            CLASSPATH_TEMPLATE_CACHE.put(id, new SoftReference<>(loaded));
+        }
+        return loaded;
     }
 
     private static StructureTemplate loadTemplateFromClasspath(Identifier id) {

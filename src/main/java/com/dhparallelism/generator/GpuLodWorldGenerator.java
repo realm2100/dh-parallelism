@@ -33,6 +33,7 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
 import org.lwjgl.system.MemoryUtil;
 
+import java.lang.ref.SoftReference;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
@@ -77,8 +78,29 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
     private final ExecutorService unpackWorkers;
     private final Object throttledDispatchLock = new Object();
     private final Object pacingSleepLock = new Object();
-    private final ThreadLocal<PairCacheScratch> pairIdCacheScratch;
-    private final ThreadLocal<ArrayList<DhApiTerrainDataPoint>> fallbackColScratch;
+    private final int pairCacheSize;
+    private final ThreadLocal<SoftReference<PairCacheScratch>> pairIdCacheScratch = new ThreadLocal<>();
+    private final ThreadLocal<SoftReference<ArrayList<DhApiTerrainDataPoint>>> fallbackColScratch = new ThreadLocal<>();
+
+    private PairCacheScratch acquirePairCacheScratch() {
+        SoftReference<PairCacheScratch> ref = pairIdCacheScratch.get();
+        PairCacheScratch scratch = ref != null ? ref.get() : null;
+        if (scratch == null) {
+            scratch = new PairCacheScratch(pairCacheSize);
+            pairIdCacheScratch.set(new SoftReference<>(scratch));
+        }
+        return scratch;
+    }
+
+    private ArrayList<DhApiTerrainDataPoint> acquireFallbackColScratch() {
+        SoftReference<ArrayList<DhApiTerrainDataPoint>> ref = fallbackColScratch.get();
+        ArrayList<DhApiTerrainDataPoint> list = ref != null ? ref.get() : null;
+        if (list == null) {
+            list = new ArrayList<>(compiledShader.maxRunsPerColumn());
+            fallbackColScratch.set(new SoftReference<>(list));
+        }
+        return list;
+    }
 
     private static final class PairCacheScratch {
         final int[] ids;
@@ -188,9 +210,12 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
         }
         this.canUseDirectFastPath = allInternal;
 
-        int pairCacheSize = Math.max(1, blockPalette.size() * biomePalette.size());
-        this.pairIdCacheScratch = ThreadLocal.withInitial(() -> new PairCacheScratch(pairCacheSize));
-        this.fallbackColScratch = ThreadLocal.withInitial(() -> new ArrayList<>(compiledShader.maxRunsPerColumn()));
+        this.pairCacheSize = Math.max(1, blockPalette.size() * biomePalette.size());
+
+        // Launch 2 dedicated low-priority GPU batcher loops (serialized when throttled, overlapping in UNLIMITED)
+        // + 1 spare slot for /dhp bench or fence-timeout retirement (avoids allocating 5 unused host-mapped slots)
+        int batchWorkerCount = Math.min(2, DhParallelismConfig.COMPUTE_SLOTS);
+        int pipelineSlots = Math.min(DhParallelismConfig.COMPUTE_SLOTS, batchWorkerCount + 1);
 
         // Compile GLSL 450 -> SPIR-V and build Vulkan compute pipeline
         ByteBuffer spirv = GlslToSpirvCompiler.compileComputeShader(
@@ -204,7 +229,7 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
                     compiledShader.materials().clayBandBlockIds(),
                     compiledShader.structureAtlasData(),
                     compiledShader.maxStructurePieceInts(),
-                    DhParallelismConfig.COMPUTE_SLOTS,
+                    pipelineSlots,
                     DEFAULT_DH_SECTION_WIDTH,
                     MAX_BATCH_TILES,
                     compiledShader.maxRunsPerColumn(),
@@ -214,9 +239,7 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
             MemoryUtil.memFree(spirv);
         }
 
-        // Launch 2 dedicated low-priority GPU batcher loops (serialized when throttled, overlapping in UNLIMITED)
-        // + capped low-priority CPU unpack pool so Minecraft's render & chunk-meshing threads never starve
-        int batchWorkerCount = Math.min(2, DhParallelismConfig.COMPUTE_SLOTS);
+        // Capped low-priority CPU unpack pool so Minecraft's render & chunk-meshing threads never starve
         int unpackThreadCount = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 3));
         this.batchWorkers = Executors.newFixedThreadPool(batchWorkerCount, r -> {
             Thread t = new Thread(r, "DH-Parallelism-GPU-" + THREAD_COUNTER.incrementAndGet());
@@ -692,7 +715,7 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
         byte stepByte = step.value;
         byte compByte = EDhApiWorldCompressionMode.MERGE_SAME_BLOCKS.value;
 
-        PairCacheScratch scratch = pairIdCacheScratch.get();
+        PairCacheScratch scratch = acquirePairCacheScratch();
         int[] pairCache = scratch.ids;
         int[] touched = scratch.touched;
         int touchedCount = 0;
@@ -798,7 +821,7 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
     ) {
         int blockPaletteSize = apiBlockWrappers.length;
         int biomePaletteSize = apiBiomeWrappers.length;
-        ArrayList<DhApiTerrainDataPoint> colList = fallbackColScratch.get();
+        ArrayList<DhApiTerrainDataPoint> colList = acquireFallbackColScratch();
         int w0Base = VirtualLodCache.SECTION_COLUMNS;
         int w1Base = VirtualLodCache.SECTION_COLUMNS + totalRuns * 4;
         int width = FullDataSourceV2.WIDTH;
@@ -870,7 +893,7 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
         byte stepByte = step.value;
         byte compByte = EDhApiWorldCompressionMode.MERGE_SAME_BLOCKS.value;
 
-        PairCacheScratch scratch = pairIdCacheScratch.get();
+        PairCacheScratch scratch = acquirePairCacheScratch();
         int[] pairCache = scratch.ids;
         int[] touched = scratch.touched;
         int touchedCount = 0;
@@ -962,7 +985,7 @@ public final class GpuLodWorldGenerator implements IDhApiWorldGenerator {
         int maxRuns = compiledShader.maxRunsPerColumn();
         int blockPaletteSize = apiBlockWrappers.length;
         int biomePaletteSize = apiBiomeWrappers.length;
-        ArrayList<DhApiTerrainDataPoint> colList = fallbackColScratch.get();
+        ArrayList<DhApiTerrainDataPoint> colList = acquireFallbackColScratch();
 
         for (int relZ = 0; relZ < widthCols; relZ++) {
             int rowBase = relZ * widthCols;

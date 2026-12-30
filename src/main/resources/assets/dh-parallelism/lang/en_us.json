@@ -24,6 +24,12 @@
   "dhparallelism.config.progress_hud.tooltip": "Shows an auto-fading top-right card while compiling Vulkan shaders or streaming GPU LODs.",
   "dhparallelism.config.active_gpu": "Active Vulkan GPU: %s",
   "dhparallelism.config.active_gpu.tooltip": "Detected Vulkan Compute Device:\n%s",
+  "dhparallelism.config.render_distance.value": "LOD Render Distance: %s chunks",
+  "dhparallelism.config.render_distance.world_border": "LOD Render Distance: %s chunks (World Border)",
+  "dhparallelism.config.render_distance.iris_capped": "LOD Render Distance: %s chunks (Shader Cap)",
+  "dhparallelism.config.render_distance.tooltip": "Synced directly with Distant Horizons' LOD render distance.\nWith DH's native renderer + Parallelism Detail 0..20, scales logarithmically all the way up to %s chunks (full world border).\nApplies on release.",
+  "dhparallelism.config.render_distance.tooltip.iris": "Capped at %s chunks while Iris shaders (or a Detail-8 renderer) are active.\nIris limits Distant Horizons to Detail 8, so higher distances cause quadratic VRAM/RAM spikes.\nDisable shaders to unlock up to %s chunks.",
+  "dhparallelism.config.render_distance.tooltip.iris_clamped": "Temporarily capped at %s chunks while Iris shaders are active (saved distance: %s chunks).\nDisable shaders to automatically restore your saved render distance, or lower the slider below the cap to set a new distance.",
 
   "dhparallelism.config.section.visual": "GPU Surface & Structure Features",
   "dhparallelism.config.trees": "3D Trees",
@@ -76,7 +82,7 @@
   "dhparallelism.cmd.toggle.off": "[DH Parallelism] GPU LOD generation DISABLED",
   "dhparallelism.cmd.virtual.cleared": "[DH Parallelism] Cleared Virtual LOD in-memory cache.",
 
-  "dhparallelism.mp.high_rd_warning": "[DH Parallelism] Warning: Distant Horizons render distance is very high (%s chunks > %s), which may increase VRAM and virtual cache usage.",
+  "dhparallelism.rd.iris_clamped": "[DH Parallelism] Iris shaders limit Distant Horizons to Detail 8 — render distance temporarily clamped from %s to %s chunks (will restore automatically when shaders are disabled).",
   "dhparallelism.mp.seed_prompt.prefix": "[DH Parallelism] ",
   "dhparallelism.mp.seed_prompt.before": "This server does not have Distant Horizons installed. Run ",
   "dhparallelism.mp.seed_prompt.hover": "Click to enter this server's world seed",
@@ -99,8 +105,7 @@
   "dhparallelism.mp.server_has_dh": "[DH Parallelism] This server already has Distant Horizons installed; server-side DH handles LODs.",
   "dhparallelism.mp.unsupported_dim": "[DH Parallelism] Client-side GPU seed generation supports vanilla Overworld, Nether, and End dimensions (current: %s).",
   "dhparallelism.mp.seed_mismatch": "[DH Parallelism] Seed does not match currently rendered chunks (%s) — either the seed is incorrect or this server uses custom worldgen. Run '/dhparallelism seed %s force' to generate anyway.",
-  "dhparallelism.mp.seed_verified": "[DH Parallelism] Seed verified (%s)! Compiling Vulkan GPU LOD generator for %s (DH RD: %s chunks)...",
+  "dhparallelism.mp.seed_verified": "[DH Parallelism] Seed verified and saved for %s.",
   "dhparallelism.mp.vulkan_failed": "[DH Parallelism] Could not initialize Vulkan compute GPU (%s). Update your GPU drivers or check latest.log.",
-  "dhparallelism.mp.shader_ready.virtual": "[DH Parallelism] GPU shader ready on %s (%ss) — streaming Virtual LODs (Zero-SQLite)!",
   "dhparallelism.mp.gen_failed": "[DH Parallelism] GPU LOD generator failed (%s). Check latest.log."
 }

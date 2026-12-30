@@ -77,7 +77,7 @@ public final class EndCityStructureCompiler {
     private static final int SEPARATION_CHUNKS = 11;
     private static final int SALT = 10387313;
     private static final int CITY_MAX_REACH_BLOCKS = 176;
-    private static final int MAX_REGION_CACHE_ENTRIES = 8192;
+    private static final int MAX_REGION_CACHE_ENTRIES = 2048;
 
     static final String[] TEMPLATE_NAMES = {
             "base_floor",           // 0

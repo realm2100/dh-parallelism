@@ -56,7 +56,7 @@ public final class RavineCarverPlanner {
     private static final int CARVER_CHUNK_RADIUS = 8;
     private static final int REGION_SHIFT = 3; // 8x8 chunks per cached region
     private static final int REGION_SIZE = 1 << REGION_SHIFT;
-    private static final int MAX_REGION_CACHE_ENTRIES = 4096;
+    private static final int MAX_REGION_CACHE_ENTRIES = 2048;
     /** Spline step stride when merging raw 1-block ellipsoid steps into capsule segments. */
     private static final int CAPSULE_STEP_STRIDE = 4;
 

@@ -334,7 +334,7 @@ public final class DhParallelismLoadingHud {
                 lastGovScale = govScale;
 
                 String detail = cps > 0.0
-                        ? I18n.get("dhparallelism.hud.detail_speed", String.format(Locale.ROOT, "%,.0f", cps))
+                        ? I18n.get("dhparallelism.hud.detail_speed", formatSpeed(cps))
                         : I18n.get("dhparallelism.hud.streaming");
                 lastReadyDetail = I18n.get("dhparallelism.hud.up_to_date");
                 return new HudState(title, detail, govScale, true, idleBoost, false, true, false, 1.0f);
@@ -361,6 +361,19 @@ public final class DhParallelismLoadingHud {
             lastReadyNanos = 0L;
         }
         return null;
+    }
+
+    static String formatSpeed(double cps) {
+        if (cps >= 1_000_000_000_000.0) {
+            return String.format(Locale.ROOT, "%.1fT", cps / 1_000_000_000_000.0);
+        }
+        if (cps >= 1_000_000_000.0) {
+            return String.format(Locale.ROOT, "%.1fB", cps / 1_000_000_000.0);
+        }
+        if (cps >= 10_000_000.0) {
+            return String.format(Locale.ROOT, "%.1fM", cps / 1_000_000.0);
+        }
+        return String.format(Locale.ROOT, "%,.0f", cps);
     }
 
     public static String localizeDimensionName(String dimName) {

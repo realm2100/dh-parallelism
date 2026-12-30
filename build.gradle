@@ -81,9 +81,209 @@ java {
     withSourcesJar()
 }
 
+// Apply Distant Horizons' own access widener to test-only copies of the referenced MC classes
+// so JUnit benchmarks (e.g. VanillaDhComparisonBenchmarkTest) can invoke unmodified vanilla DH 3.5.0
+// outside Fabric Loader without modifying the production mod JAR.
+def dhWidenedTestClassesDir = layout.buildDirectory.dir("dh-widened-test-classes")
+
+def prepareDhWidenedTestClasses = tasks.register("prepareDhWidenedTestClasses") {
+    outputs.dir(dhWidenedTestClassesDir)
+    doLast {
+        def outDir = dhWidenedTestClassesDir.get().asFile
+        if (outDir.exists()) outDir.deleteDir()
+        outDir.mkdirs()
+
+        def runtimeFiles = configurations.testRuntimeClasspath.files
+        def dhJar = runtimeFiles.find { it.name.contains("uCdwusMi") || it.name.toLowerCase().contains("distanthorizons") }
+        def mcJar = runtimeFiles.find { it.name.startsWith("minecraft-") && it.name.endsWith(".jar") }
+        if (dhJar == null || mcJar == null) {
+            logger.warn("Skipping DH test access-widener prep (dhJar={}, mcJar={})", dhJar, mcJar)
+            return
+        }
+
+        // Parse DH's bundled *.accesswidener (v1/v2)
+        def entriesByClass = [:].withDefault { [] }
+        new java.util.zip.ZipFile(dhJar).withCloseable { zf ->
+            def awEntry = zf.entries().toList().find { it.name.endsWith(".accesswidener") }
+            if (awEntry == null) return
+            zf.getInputStream(awEntry).eachLine("UTF-8") { raw ->
+                def line = raw.replaceAll(/#.*/, "").trim()
+                if (line.isEmpty() || line.startsWith("accessWidener")) return
+                def parts = line.split(/\s+/)
+                if (parts.length >= 3) {
+                    entriesByClass[parts[2]] << parts
+                }
+            }
+        }
+
+        def widenPublic = { int acc ->
+            (acc & ~(org.objectweb.asm.Opcodes.ACC_PRIVATE | org.objectweb.asm.Opcodes.ACC_PROTECTED)) | org.objectweb.asm.Opcodes.ACC_PUBLIC
+        }
+
+        // Also ensure classes needing DH's server-side worldgen thread-safety mixins
+        // (MixinTracingExecutor, MixinServerLevelStructureManager, MixinLevelTicks) are included
+        entriesByClass["net/minecraft/TracingExecutor"]
+        entriesByClass["net/minecraft/server/level/ServerLevel"]
+        entriesByClass["net/minecraft/world/ticks/LevelTicks"]
+
+        new java.util.zip.ZipFile(mcJar).withCloseable { zf ->
+            entriesByClass.each { classInternal, rules ->
+                def zipEntry = zf.getEntry(classInternal + ".class")
+                if (zipEntry == null) return
+                def bytes = zf.getInputStream(zipEntry).bytes
+                boolean needsFrames = classInternal == "net/minecraft/TracingExecutor" ||
+                        classInternal == "net/minecraft/server/level/ServerLevel" ||
+                        classInternal == "net/minecraft/world/ticks/LevelTicks"
+                def cr = new org.objectweb.asm.ClassReader(bytes)
+                def cw = new org.objectweb.asm.ClassWriter(needsFrames ? org.objectweb.asm.ClassWriter.COMPUTE_MAXS : 0)
+                def cv = new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, cw) {
+                    @Override
+                    void visit(int version, int access, String name, String sig, String superName, String[] ifaces) {
+                        int a = access
+                        rules.each { r ->
+                            if (r[1] == "class" && r[0] == "accessible") a = widenPublic(a)
+                            if (r[1] == "class" && r[0] == "extendable") a = widenPublic(a) & ~org.objectweb.asm.Opcodes.ACC_FINAL
+                        }
+                        super.visit(version, a, name, sig, superName, ifaces)
+                    }
+
+                    @Override
+                    void visitInnerClass(String name, String outerName, String innerName, int access) {
+                        int a = access
+                        if (entriesByClass.containsKey(name)) {
+                            entriesByClass[name].each { r ->
+                                if (r[1] == "class" && r[0] == "accessible") a = widenPublic(a)
+                            }
+                        }
+                        super.visitInnerClass(name, outerName, innerName, a)
+                    }
+
+                    @Override
+                    org.objectweb.asm.FieldVisitor visitField(int access, String name, String desc, String sig, Object val) {
+                        int a = access
+                        rules.each { r ->
+                            if (r[1] == "field" && r.length >= 5 && r[3] == name && r[4] == desc) {
+                                if (r[0] == "accessible") a = widenPublic(a)
+                                if (r[0] == "mutable") a &= ~org.objectweb.asm.Opcodes.ACC_FINAL
+                            }
+                        }
+                        return super.visitField(a, name, desc, sig, val)
+                    }
+
+                    @Override
+                    org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                        int a = access
+                        rules.each { r ->
+                            if (r[1] == "method" && r.length >= 5 && r[3] == name && r[4] == desc) {
+                                if (r[0] == "accessible") a = widenPublic(a)
+                                if (r[0] == "extendable") a = widenPublic(a) & ~org.objectweb.asm.Opcodes.ACC_FINAL
+                            }
+                        }
+                        def mv = super.visitMethod(a, name, desc, sig, ex)
+                        if (classInternal == "net/minecraft/TracingExecutor" && name == "forName" && desc == "(Ljava/lang/String;)Ljava/util/concurrent/Executor;") {
+                            return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, mv) {
+                                @Override
+                                void visitCode() {
+                                    super.visitCode()
+                                    def skip = new org.objectweb.asm.Label()
+                                    mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, "com/seibel/distanthorizons/api/DhApi", "isDhThread", "()Z", false)
+                                    mv.visitJumpInsn(org.objectweb.asm.Opcodes.IFEQ, skip)
+                                    mv.visitTypeInsn(org.objectweb.asm.Opcodes.NEW, "com/seibel/distanthorizons/core/util/objects/RunOnThisThreadExecutorService")
+                                    mv.visitInsn(org.objectweb.asm.Opcodes.DUP)
+                                    mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESPECIAL, "com/seibel/distanthorizons/core/util/objects/RunOnThisThreadExecutorService", "<init>", "()V", false)
+                                    mv.visitInsn(org.objectweb.asm.Opcodes.ARETURN)
+                                    mv.visitLabel(skip)
+                                    mv.visitFrame(org.objectweb.asm.Opcodes.F_SAME, 0, null, 0, null)
+                                }
+                            }
+                        }
+                        if (classInternal == "net/minecraft/TracingExecutor" && name == "execute" && desc == "(Ljava/lang/Runnable;)V") {
+                            return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, mv) {
+                                @Override
+                                void visitCode() {
+                                    super.visitCode()
+                                    def skip = new org.objectweb.asm.Label()
+                                    mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, "com/seibel/distanthorizons/api/DhApi", "isDhThread", "()Z", false)
+                                    mv.visitJumpInsn(org.objectweb.asm.Opcodes.IFEQ, skip)
+                                    mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 1)
+                                    mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKEINTERFACE, "java/lang/Runnable", "run", "()V", true)
+                                    mv.visitInsn(org.objectweb.asm.Opcodes.RETURN)
+                                    mv.visitLabel(skip)
+                                    mv.visitFrame(org.objectweb.asm.Opcodes.F_SAME, 0, null, 0, null)
+                                }
+                            }
+                        }
+                        if (classInternal == "net/minecraft/server/level/ServerLevel" && name == "structureManager" && desc == "()Lnet/minecraft/world/level/StructureManager;") {
+                            return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, mv) {
+                                @Override
+                                void visitCode() {
+                                    super.visitCode()
+                                    def skip = new org.objectweb.asm.Label()
+                                    mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0)
+                                    mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, "com/seibel/distanthorizons/common/wrappers/worldGeneration/mimicObject/WorldGenStructFeatManager", "getThreadOverride", "(Lnet/minecraft/server/level/ServerLevel;)Lcom/seibel/distanthorizons/common/wrappers/worldGeneration/mimicObject/WorldGenStructFeatManager;", false)
+                                    mv.visitInsn(org.objectweb.asm.Opcodes.DUP)
+                                    mv.visitJumpInsn(org.objectweb.asm.Opcodes.IFNULL, skip)
+                                    mv.visitInsn(org.objectweb.asm.Opcodes.ARETURN)
+                                    mv.visitLabel(skip)
+                                    mv.visitFrame(org.objectweb.asm.Opcodes.F_SAME1, 0, null, 1, ["com/seibel/distanthorizons/common/wrappers/worldGeneration/mimicObject/WorldGenStructFeatManager"] as Object[])
+                                    mv.visitInsn(org.objectweb.asm.Opcodes.POP)
+                                }
+                            }
+                        }
+                        if (classInternal == "net/minecraft/world/ticks/LevelTicks" && name == "schedule" && desc == "(Lnet/minecraft/world/ticks/ScheduledTick;)V") {
+                            return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, mv) {
+                                @Override
+                                void visitCode() {
+                                    super.visitCode()
+                                    def skip = new org.objectweb.asm.Label()
+                                    mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, "com/seibel/distanthorizons/api/DhApi", "isDhThread", "()Z", false)
+                                    mv.visitJumpInsn(org.objectweb.asm.Opcodes.IFEQ, skip)
+                                    mv.visitInsn(org.objectweb.asm.Opcodes.RETURN)
+                                    mv.visitLabel(skip)
+                                    mv.visitFrame(org.objectweb.asm.Opcodes.F_SAME, 0, null, 0, null)
+                                }
+                            }
+                        }
+                        return mv
+                    }
+                }
+                cr.accept(cv, 0)
+                def outFile = new File(outDir, classInternal + ".class")
+                outFile.parentFile.mkdirs()
+                outFile.bytes = cw.toByteArray()
+            }
+        }
+    }
+}
+
 test {
+    dependsOn prepareDhWidenedTestClasses
+    classpath = files(dhWidenedTestClassesDir) + classpath
+    useJUnitPlatform {
+        // Keep default `./gradlew test` fast by excluding heavy benchmarks unless targeted with `--tests`
+        if (!gradle.startParameter.taskRequests.toString().contains("--tests")) {
+            excludeTags "benchmark"
+        }
+    }
+    jvmArgs '-Xmx4G'
+    testLogging {
+        events "passed", "skipped", "failed", "standardOut", "standardError"
+        showStandardStreams = true
+    }
+}
+
+tasks.register("benchmarkVanillaDh", Test) {
+    description = "Runs the head-to-head Vanilla Distant Horizons 3.5.0 vs DH Parallelism hardware benchmark."
+    group = "verification"
+    dependsOn prepareDhWidenedTestClasses, testClasses
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = files(dhWidenedTestClassesDir) + sourceSets.test.runtimeClasspath
     useJUnitPlatform()
     jvmArgs '-Xmx4G'
+    filter {
+        includeTestsMatching "com.dhparallelism.VanillaDhComparisonBenchmarkTest"
+    }
+    outputs.upToDateWhen { false }
     testLogging {
         events "passed", "skipped", "failed", "standardOut", "standardError"
         showStandardStreams = true

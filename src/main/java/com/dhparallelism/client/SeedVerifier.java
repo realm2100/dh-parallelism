@@ -1,13 +1,13 @@
 package com.dhparallelism.client;
 
 import com.dhparallelism.DhParallelismMod;
+import com.dhparallelism.compiler.LandmarkStructureCompiler;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.tags.BlockTags;
@@ -31,8 +31,6 @@ import java.util.OptionalLong;
  * and servers running custom/non-vanilla worldgen (e.g., Terralith, Tectonic, custom maps).
  */
 public final class SeedVerifier {
-    private static volatile HolderLookup.Provider cachedVanillaLookup;
-
     private SeedVerifier() {}
 
     public record DimensionWorldgen(
@@ -65,16 +63,9 @@ public final class SeedVerifier {
     }
 
     public static HolderLookup.Provider getVanillaLookup() {
-        HolderLookup.Provider existing = cachedVanillaLookup;
-        if (existing != null) {
-            return existing;
-        }
-        synchronized (SeedVerifier.class) {
-            if (cachedVanillaLookup == null) {
-                cachedVanillaLookup = VanillaRegistries.createWorldLookup();
-            }
-            return cachedVanillaLookup;
-        }
+        // Share the single JVM-wide vanilla registry lookup with LandmarkStructureCompiler
+        // instead of holding two separate VanillaRegistries.createWorldLookup() copies on heap.
+        return LandmarkStructureCompiler.getVanillaLookup();
     }
 
     public static Optional<DimensionWorldgen> buildVanillaWorldgen(ResourceKey<Level> dimension, long seed) {

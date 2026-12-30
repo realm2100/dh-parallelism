@@ -7,6 +7,7 @@ import com.seibel.distanthorizons.core.dataObjects.fullData.sources.FullDataSour
 import com.seibel.distanthorizons.core.enums.EDhDirection;
 import com.seibel.distanthorizons.core.pos.DhSectionPos;
 
+import java.lang.ref.SoftReference;
 import java.nio.IntBuffer;
 import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
@@ -55,12 +56,11 @@ public final class VirtualLodCache {
         LZ4_DECOMPRESSOR = decomp;
     }
 
-    private static final ThreadLocal<byte[]> PACK_RAW_SCRATCH =
-            ThreadLocal.withInitial(() -> new byte[SECTION_COLUMNS + SECTION_COLUMNS * 16 * 8]);
-    private static final ThreadLocal<byte[]> PACK_COMP_SCRATCH =
-            ThreadLocal.withInitial(() -> new byte[SECTION_COLUMNS + SECTION_COLUMNS * 16 * 8]);
-    private static final ThreadLocal<byte[]> DECOMPRESS_SCRATCH =
-            ThreadLocal.withInitial(() -> new byte[SECTION_COLUMNS + SECTION_COLUMNS * 16 * 8]);
+    private static final int INITIAL_SCRATCH_BYTES = SECTION_COLUMNS + SECTION_COLUMNS * 16 * 8;
+
+    private static final ThreadLocal<SoftReference<byte[]>> PACK_RAW_SCRATCH = new ThreadLocal<>();
+    private static final ThreadLocal<SoftReference<byte[]>> PACK_COMP_SCRATCH = new ThreadLocal<>();
+    private static final ThreadLocal<SoftReference<byte[]>> DECOMPRESS_SCRATCH = new ThreadLocal<>();
 
     /**
      * Immutable, compact GPU RLE section payload stored in SoA layout:
@@ -246,11 +246,15 @@ public final class VirtualLodCache {
             buf[off + 3] = (byte) (v >>> 24);
         }
 
-        private static byte[] ensureScratch(ThreadLocal<byte[]> holder, int minLen) {
-            byte[] buf = holder.get();
-            if (buf.length < minLen) {
-                buf = new byte[Math.max(minLen, buf.length * 2)];
-                holder.set(buf);
+        private static byte[] ensureScratch(ThreadLocal<SoftReference<byte[]>> holder, int minLen) {
+            SoftReference<byte[]> ref = holder.get();
+            byte[] buf = ref != null ? ref.get() : null;
+            if (buf == null || buf.length < minLen) {
+                int target = buf == null
+                        ? Math.max(INITIAL_SCRATCH_BYTES, minLen)
+                        : Math.max(minLen, buf.length + (buf.length >>> 1));
+                buf = new byte[target];
+                holder.set(new SoftReference<>(buf));
             }
             return buf;
         }
@@ -315,6 +319,22 @@ public final class VirtualLodCache {
 
     public long getMaxBytes() {
         return maxBytes;
+    }
+
+    /**
+     * Lock-free, stat-neutral check for whether {@code (dimId, pos)} is already cached or currently
+     * generating in-flight (used by neighborhood prefetching to avoid redundant work or skewed stats).
+     */
+    public boolean containsOrInFlight(String dimId, long pos) {
+        if (dimId == null) {
+            return false;
+        }
+        ConcurrentHashMap<Long, CacheEntry> dimMap = entriesByDim.get(dimId);
+        if (dimMap != null && dimMap.containsKey(pos)) {
+            return true;
+        }
+        ConcurrentHashMap<Long, CompletableFuture<CachedSection>> inFlightMap = inFlightByDim.get(dimId);
+        return inFlightMap != null && inFlightMap.containsKey(pos);
     }
 
     /**

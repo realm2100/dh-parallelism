@@ -5,6 +5,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.shaderc.Shaderc;
 
+import java.lang.ref.SoftReference;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -20,7 +21,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class GlslToSpirvCompiler {
     private static final String CACHE_DIR_NAME = "dh-parallelism-cache";
-    private static final ConcurrentHashMap<String, byte[]> MEMORY_CACHE = new ConcurrentHashMap<>();
+    private static final int MAX_MEMORY_CACHE_ENTRIES = 12;
+    private static final ConcurrentHashMap<String, SoftReference<byte[]>> MEMORY_CACHE = new ConcurrentHashMap<>();
 
     public enum OptLevel {
         ZERO(Shaderc.shaderc_optimization_level_zero, "o0"),
@@ -48,7 +50,8 @@ public final class GlslToSpirvCompiler {
 
     public static ByteBuffer compileComputeShader(String glslSource, String debugName, OptLevel optLevel) {
         String cacheKey = "comp_" + optLevel.tag + "_" + sha256Hex(glslSource);
-        byte[] memHit = MEMORY_CACHE.get(cacheKey);
+        SoftReference<byte[]> memRef = MEMORY_CACHE.get(cacheKey);
+        byte[] memHit = memRef != null ? memRef.get() : null;
         if (memHit != null) {
             ByteBuffer buf = MemoryUtil.memAlloc(memHit.length);
             buf.put(memHit).flip();
@@ -69,11 +72,21 @@ public final class GlslToSpirvCompiler {
     }
 
     private static void cacheInMemory(String key, ByteBuffer spirv) {
+        if (MEMORY_CACHE.size() >= MAX_MEMORY_CACHE_ENTRIES) {
+            MEMORY_CACHE.entrySet().removeIf(e -> e.getValue().get() == null);
+            if (MEMORY_CACHE.size() >= MAX_MEMORY_CACHE_ENTRIES) {
+                int removed = 0;
+                for (String k : MEMORY_CACHE.keySet()) {
+                    if (removed++ >= (MAX_MEMORY_CACHE_ENTRIES >>> 1)) break;
+                    MEMORY_CACHE.remove(k);
+                }
+            }
+        }
         byte[] bytes = new byte[spirv.remaining()];
         int pos = spirv.position();
         spirv.get(bytes);
         spirv.position(pos);
-        MEMORY_CACHE.putIfAbsent(key, bytes);
+        MEMORY_CACHE.put(key, new SoftReference<>(bytes));
     }
 
     public static ByteBuffer compileUncached(String glslSource, String debugName) {

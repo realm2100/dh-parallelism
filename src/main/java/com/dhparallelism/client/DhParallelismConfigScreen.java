@@ -5,20 +5,23 @@ import com.dhparallelism.config.DhParallelismConfig;
 import com.dhparallelism.generator.WorldGeneratorManager;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.layouts.LinearLayout;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.OptionsSubScreen;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 
 import java.util.List;
 
 /**
- * Native Minecraft 26.4 in-game configuration screen for DH Parallelism (accessible via Mod Menu
- * or {@code /dhp config}).
+ * Native Minecraft 26.4 in-game configuration screen for DH Parallelism (accessible via the
+ * Options screen, DH's config screen, Mod Menu, or {@code /dhp config}).
  */
 public final class DhParallelismConfigScreen extends OptionsSubScreen {
     private static final List<Integer> LAZY_DETAIL0_OPTIONS = List.of(0, 12, 16, 24, 32, 48, 64, -1);
@@ -26,6 +29,7 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
     private static final List<String> GPU_THROTTLE_OPTIONS = List.of("SMOOTH", "BALANCED", "FAST", "UNLIMITED");
 
     private final DhParallelismConfig config;
+    private RenderDistanceSlider renderDistanceSlider;
 
     public DhParallelismConfigScreen(Screen lastScreen) {
         super(lastScreen, Minecraft.getInstance().options, Component.translatable("dhparallelism.config.title"));
@@ -67,6 +71,9 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
                 .build();
         gpuInfoButton.active = false;
         this.list.addBig(gpuInfoButton);
+
+        this.renderDistanceSlider = new RenderDistanceSlider(0, 0, 310, 20);
+        this.list.addBig(this.renderDistanceSlider);
 
         this.list.addHeader(Component.translatable("dhparallelism.config.section.visual").withStyle(ChatFormatting.GOLD));
 
@@ -245,8 +252,108 @@ public final class DhParallelismConfigScreen extends OptionsSubScreen {
 
     @Override
     public void onClose() {
+        if (this.renderDistanceSlider != null) {
+            this.renderDistanceSlider.commitIfDirty();
+        }
         saveAndNotify();
         super.onClose();
+    }
+
+    /**
+     * Stepped logarithmic render distance slider synchronized with Distant Horizons.
+     * Automatically caps at 4,096 chunks with a warning tooltip whenever Iris shaders or another
+     * Detail-8-capped renderer is active, and unlocks up to 1,875,000 chunks (World Border)
+     * with DH 3.5+'s native indexed renderer.
+     */
+    private static final class RenderDistanceSlider extends AbstractSliderButton {
+        private final boolean detail8Limited;
+        private final int[] presets;
+        private int selectedChunks;
+        private int committedChunks;
+
+        RenderDistanceSlider(int x, int y, int width, int height) {
+            super(x, y, width, height, Component.empty(), 0.0);
+            this.detail8Limited = DhRenderDistanceController.isDetail8Limited();
+            this.presets = DhRenderDistanceController.getActivePresets();
+            int currentRd = DhRenderDistanceController.getEffectiveRenderDistanceChunks();
+            int maxAllowed = detail8Limited
+                    ? DhRenderDistanceController.IRIS_SAFE_RENDER_DISTANCE_CHUNKS
+                    : DhRenderDistanceController.MAX_RENDER_DISTANCE_CHUNKS;
+            this.committedChunks = Math.max(DhRenderDistanceController.MIN_RENDER_DISTANCE_CHUNKS,
+                    Math.min(maxAllowed, currentRd));
+            this.selectedChunks = this.committedChunks;
+            int idx = DhRenderDistanceController.closestPresetIndex(presets, this.committedChunks);
+            this.value = DhRenderDistanceController.sliderValueFromIndex(presets, idx);
+            updateMessage();
+            updateTooltip();
+        }
+
+        @Override
+        protected void updateMessage() {
+            String numStr = DhRenderDistanceController.formatChunksNumber(selectedChunks);
+            if (detail8Limited && selectedChunks >= DhRenderDistanceController.IRIS_SAFE_RENDER_DISTANCE_CHUNKS) {
+                setMessage(Component.translatable("dhparallelism.config.render_distance.iris_capped", numStr)
+                        .withStyle(ChatFormatting.YELLOW));
+            } else if (selectedChunks >= DhRenderDistanceController.MAX_RENDER_DISTANCE_CHUNKS) {
+                setMessage(Component.translatable("dhparallelism.config.render_distance.world_border", numStr));
+            } else {
+                setMessage(Component.translatable("dhparallelism.config.render_distance.value", numStr));
+            }
+        }
+
+        private void updateTooltip() {
+            if (detail8Limited) {
+                int savedUnclamped = DhRenderDistanceController.getClampedFromChunks();
+                if (savedUnclamped > DhRenderDistanceController.IRIS_SAFE_RENDER_DISTANCE_CHUNKS) {
+                    setTooltip(Tooltip.create(Component.translatable(
+                            "dhparallelism.config.render_distance.tooltip.iris_clamped",
+                            DhRenderDistanceController.formatChunksNumber(DhRenderDistanceController.IRIS_SAFE_RENDER_DISTANCE_CHUNKS),
+                            DhRenderDistanceController.formatChunksNumber(savedUnclamped)
+                    )));
+                } else {
+                    setTooltip(Tooltip.create(Component.translatable(
+                            "dhparallelism.config.render_distance.tooltip.iris",
+                            DhRenderDistanceController.formatChunksNumber(DhRenderDistanceController.IRIS_SAFE_RENDER_DISTANCE_CHUNKS),
+                            DhRenderDistanceController.formatChunksNumber(DhRenderDistanceController.MAX_RENDER_DISTANCE_CHUNKS)
+                    )));
+                }
+            } else {
+                setTooltip(Tooltip.create(Component.translatable(
+                        "dhparallelism.config.render_distance.tooltip",
+                        DhRenderDistanceController.formatChunksNumber(DhRenderDistanceController.MAX_RENDER_DISTANCE_CHUNKS)
+                )));
+            }
+        }
+
+        @Override
+        protected void applyValue() {
+            this.selectedChunks = DhRenderDistanceController.presetFromSliderValue(presets, this.value);
+            updateMessage();
+        }
+
+        @Override
+        public void onRelease(MouseButtonEvent event) {
+            super.onRelease(event);
+            commitIfDirty();
+        }
+
+        @Override
+        public boolean keyPressed(KeyEvent event) {
+            boolean handled = super.keyPressed(event);
+            if (handled) {
+                commitIfDirty();
+            }
+            return handled;
+        }
+
+        void commitIfDirty() {
+            if (selectedChunks != committedChunks) {
+                committedChunks = DhRenderDistanceController.setUserRenderDistanceChunks(selectedChunks);
+                selectedChunks = committedChunks;
+                updateMessage();
+                updateTooltip();
+            }
+        }
     }
 
     private static int closestOption(List<Integer> options, int value) {

@@ -150,36 +150,45 @@ public final class VirtualLodService {
             return cached != null ? ctx.generator.materializeFullDataSource(cached, null) : null;
         }
 
-        int lightCols = countLightColumns(sqliteDs, null);
-        if (lightCols >= SECTION_COLUMNS) {
-            ctx.overlayIndex.compareAndSetState(pos, token, SqliteOverlayIndex.STATE_COMPLETE_LIGHT);
-            return sqliteDs;
-        }
-        if (lightCols == 0) {
-            ctx.overlayIndex.compareAndSetState(pos, token, SqliteOverlayIndex.STATE_NO_LIGHT);
-            sqliteDs.close();
-            VirtualLodCache.CachedSection cached = fetchOrGenerateVirtual(ctx.dimId, pos, ctx.generator);
-            return cached != null ? ctx.generator.materializeFullDataSource(cached, null) : null;
-        }
-
-        // Partial LIGHT overlay: generate/fetch virtual GPU section and composite SQLite LIGHT columns on top
-        ctx.overlayIndex.compareAndSetState(pos, token, SqliteOverlayIndex.STATE_PARTIAL_LIGHT);
-        VirtualLodCache.CachedSection cached = fetchOrGenerateVirtual(ctx.dimId, pos, ctx.generator);
-        if (cached == null) {
-            return sqliteDs;
-        }
-        FullDataSourceV2 virtualDs = ctx.generator.materializeFullDataSource(cached, null);
-        if (virtualDs == null) {
-            return sqliteDs;
-        }
+        boolean transferSqliteOwnership = false;
         try {
-            compositeLightOverlay(virtualDs, sqliteDs, null);
-            return virtualDs;
-        } catch (Throwable t) {
-            virtualDs.close();
-            throw t;
+            int lightCols = countLightColumns(sqliteDs, null);
+            if (lightCols >= SECTION_COLUMNS) {
+                ctx.overlayIndex.compareAndSetState(pos, token, SqliteOverlayIndex.STATE_COMPLETE_LIGHT);
+                transferSqliteOwnership = true;
+                return sqliteDs;
+            }
+            if (lightCols == 0) {
+                ctx.overlayIndex.compareAndSetState(pos, token, SqliteOverlayIndex.STATE_NO_LIGHT);
+                sqliteDs.close();
+                sqliteDs = null;
+                VirtualLodCache.CachedSection cached = fetchOrGenerateVirtual(ctx.dimId, pos, ctx.generator);
+                return cached != null ? ctx.generator.materializeFullDataSource(cached, null) : null;
+            }
+
+            // Partial LIGHT overlay: generate/fetch virtual GPU section and composite SQLite LIGHT columns on top
+            ctx.overlayIndex.compareAndSetState(pos, token, SqliteOverlayIndex.STATE_PARTIAL_LIGHT);
+            VirtualLodCache.CachedSection cached = fetchOrGenerateVirtual(ctx.dimId, pos, ctx.generator);
+            if (cached == null) {
+                transferSqliteOwnership = true;
+                return sqliteDs;
+            }
+            FullDataSourceV2 virtualDs = ctx.generator.materializeFullDataSource(cached, null);
+            if (virtualDs == null) {
+                transferSqliteOwnership = true;
+                return sqliteDs;
+            }
+            try {
+                compositeLightOverlay(virtualDs, sqliteDs, null);
+                return virtualDs;
+            } catch (Throwable t) {
+                virtualDs.close();
+                throw t;
+            }
         } finally {
-            sqliteDs.close();
+            if (!transferSqliteOwnership && sqliteDs != null) {
+                sqliteDs.close();
+            }
         }
     }
 
@@ -217,33 +226,42 @@ public final class VirtualLodService {
             return cached != null ? ctx.generator.materializeFullDataSource(cached, adjDir) : null;
         }
 
-        int lightEdgeCols = countLightColumns(sqliteAdj, adjDir);
-        int expectedEdgeCols = getRegionColumnCount(adjDir);
-        if (lightEdgeCols >= expectedEdgeCols) {
-            return sqliteAdj;
-        }
-        if (lightEdgeCols == 0) {
-            sqliteAdj.close();
-            VirtualLodCache.CachedSection cached = fetchOrGenerateVirtual(ctx.dimId, pos, ctx.generator);
-            return cached != null ? ctx.generator.materializeFullDataSource(cached, adjDir) : null;
-        }
-
-        VirtualLodCache.CachedSection cached = fetchOrGenerateVirtual(ctx.dimId, pos, ctx.generator);
-        if (cached == null) {
-            return sqliteAdj;
-        }
-        FullDataSourceV2 virtualAdj = ctx.generator.materializeFullDataSource(cached, adjDir);
-        if (virtualAdj == null) {
-            return sqliteAdj;
-        }
+        boolean transferSqliteOwnership = false;
         try {
-            compositeLightOverlay(virtualAdj, sqliteAdj, adjDir);
-            return virtualAdj;
-        } catch (Throwable t) {
-            virtualAdj.close();
-            throw t;
+            int lightEdgeCols = countLightColumns(sqliteAdj, adjDir);
+            int expectedEdgeCols = getRegionColumnCount(adjDir);
+            if (lightEdgeCols >= expectedEdgeCols) {
+                transferSqliteOwnership = true;
+                return sqliteAdj;
+            }
+            if (lightEdgeCols == 0) {
+                sqliteAdj.close();
+                sqliteAdj = null;
+                VirtualLodCache.CachedSection cached = fetchOrGenerateVirtual(ctx.dimId, pos, ctx.generator);
+                return cached != null ? ctx.generator.materializeFullDataSource(cached, adjDir) : null;
+            }
+
+            VirtualLodCache.CachedSection cached = fetchOrGenerateVirtual(ctx.dimId, pos, ctx.generator);
+            if (cached == null) {
+                transferSqliteOwnership = true;
+                return sqliteAdj;
+            }
+            FullDataSourceV2 virtualAdj = ctx.generator.materializeFullDataSource(cached, adjDir);
+            if (virtualAdj == null) {
+                transferSqliteOwnership = true;
+                return sqliteAdj;
+            }
+            try {
+                compositeLightOverlay(virtualAdj, sqliteAdj, adjDir);
+                return virtualAdj;
+            } catch (Throwable t) {
+                virtualAdj.close();
+                throw t;
+            }
         } finally {
-            sqliteAdj.close();
+            if (!transferSqliteOwnership && sqliteAdj != null) {
+                sqliteAdj.close();
+            }
         }
     }
 
@@ -280,6 +298,48 @@ public final class VirtualLodService {
         if (dimId != null) {
             cache.pinNeighborhood(dimId, centerPos);
         }
+    }
+
+    /**
+     * Pins {@code centerPos} and its 4 cardinal neighbors in {@link VirtualLodCache} AND
+     * non-blockingly prefetches any missing virtual sections among all 5 positions into the GPU
+     * batcher in a single wave. Eliminates the 5× sequential round-trip stall when DH's
+     * {@code LodRenderSection.getAndBuildRenderData()} calls {@code get(center)} followed by 4
+     * sequential {@code getAdjForDirection()} calls (most noticeable when zooming into Detail 0).
+     *
+     * @return {@code true} if the neighborhood was pinned (caller must pair with {@link #unpinNeighborhood}).
+     */
+    public boolean pinAndPrefetchNeighborhood(FullDataSourceProviderV2 provider, long centerPos) {
+        ActiveContext ctx = resolveActiveContext(provider, centerPos);
+        if (ctx == null) {
+            return false;
+        }
+        cache.pinNeighborhood(ctx.dimId, centerPos);
+        try {
+            ctx.overlayIndex.ensureInitialized(provider.repo);
+            prefetchVirtualIfNeeded(ctx, centerPos);
+            for (EDhDirection dir : EDhDirection.CARDINAL_COMPASS) {
+                prefetchVirtualIfNeeded(ctx, DhSectionPos.getAdjacentPos(centerPos, dir));
+            }
+        } catch (Throwable ignored) {
+            // Prefetch is best-effort; foreground get()/getAdjForDirection() will still resolve cleanly
+        }
+        return true;
+    }
+
+    private void prefetchVirtualIfNeeded(ActiveContext ctx, long pos) {
+        byte state = ctx.overlayIndex.getState(pos);
+        // Only prefetch positions known to need virtual GPU terrain (never waste GPU work on
+        // COMPLETE_LIGHT or unclassified PRESENT_UNKNOWN SQLite sections).
+        if (state != SqliteOverlayIndex.STATE_ABSENT
+                && state != SqliteOverlayIndex.STATE_NO_LIGHT
+                && state != SqliteOverlayIndex.STATE_PARTIAL_LIGHT) {
+            return;
+        }
+        if (cache.containsOrInFlight(ctx.dimId, pos)) {
+            return;
+        }
+        cache.getOrCompute(ctx.dimId, pos, () -> ctx.generator.generateVirtualSectionAsync(pos));
     }
 
     public void unpinNeighborhood(FullDataSourceProviderV2 provider, long centerPos) {

@@ -557,6 +557,36 @@ public class VirtualLodCacheTest {
         return VirtualLodCache.CachedSection.packFromRawIntArray(pos, raw, 0, intsPerCol, runsPerCol);
     }
 
+    @Test
+    void testContainsOrInFlightAndSoftScratchOversizedSection() throws Exception {
+        VirtualLodCache cache = VirtualLodCache.withMemoryMb(64);
+        long pos = DhSectionPos.encode((byte) 6, 77, -88);
+        assertFalse(cache.containsOrInFlight(DIM_OVERWORLD, pos));
+        assertEquals(0L, cache.getHits());
+        assertEquals(0L, cache.getMisses());
+
+        CompletableFuture<VirtualLodCache.CachedSection> gate = new CompletableFuture<>();
+        CompletableFuture<VirtualLodCache.CachedSection> inFlight =
+                cache.getOrCompute(DIM_OVERWORLD, pos, () -> gate);
+        assertTrue(cache.containsOrInFlight(DIM_OVERWORLD, pos));
+        assertEquals(0L, cache.getHits());
+        assertEquals(1L, cache.getMisses());
+
+        // Oversized 24-run section exercises dynamic growth of SoftReference scratch buffers (> 516 KB)
+        VirtualLodCache.CachedSection bigSection = buildSyntheticSection(pos, 24, 99);
+        gate.complete(bigSection);
+        assertSame(bigSection, inFlight.get(5, TimeUnit.SECONDS));
+
+        assertTrue(cache.containsOrInFlight(DIM_OVERWORLD, pos));
+        // containsOrInFlight must stay stat-neutral
+        assertEquals(0L, cache.getHits());
+        assertEquals(1L, cache.getMisses());
+
+        byte[] decompressed = bigSection.decompressToScratch();
+        assertTrue(decompressed.length >= bigSection.getUncompressedBytes());
+        assertEquals(24, decompressed[0] & 0xFF);
+    }
+
     private static long encodePoint(int dhId, int height, int botRel, int skyLight, int blkLight) {
         return (dhId & 0x7FFFFFFFL)
                 | ((height & 0xFFFL) << 32)

@@ -9,7 +9,6 @@ import com.dhparallelism.generator.WorldGeneratorManager;
 import com.dhparallelism.vulkan.VulkanComputeContext;
 import com.seibel.distanthorizons.api.interfaces.world.IDhApiLevelWrapper;
 import com.seibel.distanthorizons.core.api.internal.SharedApi;
-import com.seibel.distanthorizons.core.config.Config;
 import com.seibel.distanthorizons.core.file.fullDatafile.V2.FullDataSourceProviderV2;
 import com.seibel.distanthorizons.core.level.AbstractDhLevel;
 import com.seibel.distanthorizons.core.level.DhClientLevel;
@@ -40,8 +39,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * Client-side controller providing:
  *  1. Multiplayer Virtual GPU LOD streaming on servers WITHOUT Distant Horizons installed (after
  *     the user enters and verifies the world seed via /dhparallelism seed <seed>).
- *  2. High DH render distance warning (default > 512 chunks) and /dhp clearlods cleanup.
- *  3. Independent non-HUD progress reporting (ACTIONBAR / CHAT / LOG).
+ *  2. Runtime Iris / Detail-8 render distance safety clamping and /dhp clearlods cleanup.
  */
 public final class ClientMultiplayerLodManager {
     private static final int JOIN_HANDSHAKE_GRACE_TICKS = 60; // 3 seconds for DH server handshake + chunks to arrive
@@ -51,7 +49,6 @@ public final class ClientMultiplayerLodManager {
     private String currentSessionKey = null;
     private int ticksInSession = 0;
     private boolean promptedForSeed = false;
-    private boolean warnedHighRd = false;
     private boolean autoSeedAttempted = false;
     private int autoSeedRetryCount = 0;
     private int nextAutoSeedTick = 0;
@@ -120,15 +117,8 @@ public final class ClientMultiplayerLodManager {
             return;
         }
 
-        // 1. High DH render distance warning (once per session, both singleplayer & multiplayer)
-        int dhRd = getDhRenderDistanceChunks();
-        if (!warnedHighRd && dhRd > DhParallelismConfig.HIGH_RENDER_DISTANCE_WARNING_CHUNKS) {
-            warnedHighRd = true;
-            sendChat(mc, Component.translatable(
-                    "dhparallelism.mp.high_rd_warning",
-                    dhRd, DhParallelismConfig.HIGH_RENDER_DISTANCE_WARNING_CHUNKS
-            ).withStyle(ChatFormatting.YELLOW));
-        }
+        // 1. Runtime Iris / Detail-8 render distance safety guard (both singleplayer & multiplayer)
+        DhRenderDistanceController.enforceIrisGuardTick(mc);
 
         if (!config.enabled || isSingleplayer) {
             return;
@@ -211,7 +201,6 @@ public final class ClientMultiplayerLodManager {
         currentSessionKey = null;
         ticksInSession = 0;
         promptedForSeed = false;
-        warnedHighRd = false;
         autoSeedAttempted = false;
         autoSeedRetryCount = 0;
         nextAutoSeedTick = 0;
@@ -778,11 +767,15 @@ public final class ClientMultiplayerLodManager {
                     promptedForSeed = true;
                     autoSeedAttempted = true;
 
-                    int dhRd = getDhRenderDistanceChunks();
-                    sendChat(mc, Component.translatable(
-                            "dhparallelism.mp.seed_verified",
-                            check.summary(), dimension.identifier().toString(), dhRd
-                    ).withStyle(ChatFormatting.GREEN));
+                    DhParallelismMod.LOGGER.info(
+                            "Multiplayer seed verified for {} ({}) — starting GPU LOD generator",
+                            dimension.identifier(), check.summary());
+                    if (!silentAuto) {
+                        sendChat(mc, Component.translatable(
+                                "dhparallelism.mp.seed_verified",
+                                dimension.identifier().toString()
+                        ).withStyle(ChatFormatting.GREEN));
+                    }
 
                     startMultiplayerWorker(mc, serverKey, dimension.identifier().toString(), seed, worldgen, dhLevel, manager);
                 });
@@ -862,15 +855,9 @@ public final class ClientMultiplayerLodManager {
                 }
 
                 double compileSec = (System.nanoTime() - compileStartNanos) / 1_000_000_000.0;
-                String gpuShort = generator.getShortGpuName();
                 DhParallelismMod.LOGGER.info(
                         "Started client-side multiplayer Virtual GPU LOD generator for {} on {} in {}s (seed={})",
                         dimId, vk.getDeviceName(), String.format(Locale.ROOT, "%.1f", compileSec), seed);
-                String secStr = String.format(Locale.ROOT, "%.1f", compileSec);
-                mc.execute(() -> sendChat(mc, Component.translatable(
-                        "dhparallelism.mp.shader_ready.virtual",
-                        gpuShort, secStr
-                ).withStyle(ChatFormatting.GREEN)));
             } catch (Throwable t) {
                 WorldGeneratorManager.endCompileStatus();
                 if (epoch == sessionEpoch.get()) {
@@ -913,12 +900,7 @@ public final class ClientMultiplayerLodManager {
     }
 
     public static int getDhRenderDistanceChunks() {
-        try {
-            Integer val = Config.Client.Advanced.Graphics.Quality.lodChunkRenderDistanceRadius.get();
-            return val != null ? Math.max(16, val) : 128;
-        } catch (Throwable ignored) {
-            return 128;
-        }
+        return DhRenderDistanceController.getEffectiveRenderDistanceChunks();
     }
 
     private static IDhClientLevel findMatchingDhClientLevel(ClientLevel clientLevel) {

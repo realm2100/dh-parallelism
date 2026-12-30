@@ -159,10 +159,10 @@ Configure everything in-game via **Mods → DH Parallelism → Configure** or `/
 ./gradlew build
 ```
 
-Run the full 52-test unit + Vulkan hardware suite (or `--tests com.dhparallelism.VanillaParityScorecardTest` for the standalone parity scorecard):
+Run the full 56-test unit + Vulkan hardware suite (or `--tests com.dhparallelism.VanillaParityScorecardTest` for the standalone parity scorecard):
 
 ```bash
 ./gradlew test
 ```
 
-The built mod JAR is placed in `build/libs/dh-parallelism-4.0.0-dev2.jar`.
+The built mod JAR is placed in `build/libs/dh-parallelism-4.0.0.jar`.
