@@ -83,6 +83,10 @@
   "dhparallelism.cmd.virtual.cleared": "[DH Parallelism] Cleared Virtual LOD in-memory cache.",
 
   "dhparallelism.rd.iris_clamped": "[DH Parallelism] Iris shaders limit Distant Horizons to Detail 8 — render distance temporarily clamped from %s to %s chunks (will restore automatically when shaders are disabled).",
+  "dhparallelism.update.prefix": "[DH Parallelism] ",
+  "dhparallelism.update.available": "Update available: %s (installed: %s) —",
+  "dhparallelism.update.link": "[Open GitHub Release]",
+  "dhparallelism.update.hover": "Click to open %s",
   "dhparallelism.mp.seed_prompt.prefix": "[DH Parallelism] ",
   "dhparallelism.mp.seed_prompt.before": "This server does not have Distant Horizons installed. Run ",
   "dhparallelism.mp.seed_prompt.hover": "Click to enter this server's world seed",

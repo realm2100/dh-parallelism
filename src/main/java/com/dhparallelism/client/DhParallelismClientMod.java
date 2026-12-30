@@ -71,6 +71,9 @@ public final class DhParallelismClientMod implements ClientModInitializer {
         // and inside Distant Horizons' own config screen so Mod Menu is completely optional.
         ScreenEvents.AFTER_INIT.register(DhParallelismClientMod::attachConfigButtonToScreen);
 
+        // Non-blocking one-time GitHub release check (notifies in chat after joining a world)
+        UpdateChecker.checkAsyncIfEnabled();
+
         DhParallelismMod.LOGGER.info("DH Parallelism client hooks initialized (HUD card, Options/DH UI button, /dhp config, multiplayer seed gen).");
     }
 

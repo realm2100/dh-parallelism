@@ -120,6 +120,11 @@ public final class ClientMultiplayerLodManager {
         // 1. Runtime Iris / Detail-8 render distance safety guard (both singleplayer & multiplayer)
         DhRenderDistanceController.enforceIrisGuardTick(mc);
 
+        // 1b. One-time GitHub update notification (after join grace period so it isn't buried in join chat)
+        if (ticksInSession >= JOIN_HANDSHAKE_GRACE_TICKS) {
+            UpdateChecker.maybeNotifyPlayer(mc);
+        }
+
         if (!config.enabled || isSingleplayer) {
             return;
         }

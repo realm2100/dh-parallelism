@@ -83,6 +83,10 @@
   "dhparallelism.cmd.virtual.cleared": "[DH Parallelism] 가상 LOD 메모리 캐시를 비웠습니다.",
 
   "dhparallelism.rd.iris_clamped": "[DH Parallelism] Iris 셰이더는 Distant Horizons를 디테일 8로 제한합니다 — 렌더 거리를 %s청크에서 %s청크로 임시 제한했습니다 (셰이더를 끄면 자동 복원됩니다).",
+  "dhparallelism.update.prefix": "[DH Parallelism] ",
+  "dhparallelism.update.available": "새 업데이트가 있습니다: %s (현재: %s) —",
+  "dhparallelism.update.link": "[GitHub 릴리스 열기]",
+  "dhparallelism.update.hover": "클릭하여 열기: %s",
   "dhparallelism.mp.seed_prompt.prefix": "[DH Parallelism] ",
   "dhparallelism.mp.seed_prompt.before": "이 서버에는 Distant Horizons가 설치되어 있지 않습니다. ",
   "dhparallelism.mp.seed_prompt.hover": "클릭하여 이 서버의 월드 시드 입력",

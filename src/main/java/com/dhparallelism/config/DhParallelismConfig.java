@@ -63,6 +63,8 @@ public final class DhParallelismConfig {
     public volatile int lazyDetail0RadiusChunks = 16;
     /** Show the auto-fading top-right GPU shader compile & LOD streaming progress HUD card. */
     public volatile boolean showProgressHud = true;
+    /** Check GitHub once per launch for newer DH Parallelism releases and notify in chat. */
+    public volatile boolean checkForUpdates = true;
     /**
      * Enables client-side GPU LOD streaming on multiplayer servers that do not have Distant Horizons
      * installed, after the player enters and verifies the world seed via /dhparallelism seed <seed>.

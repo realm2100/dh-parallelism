@@ -165,4 +165,4 @@ Run the full 56-test unit + Vulkan hardware suite (or `--tests com.dhparallelism
 ./gradlew test
 ```
 
-The built mod JAR is placed in `build/libs/dh-parallelism-4.0.0.jar`.
+The built mod JAR is placed in `build/libs/dh-parallelism-4.1.0.jar`.

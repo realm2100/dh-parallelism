@@ -2072,6 +2072,117 @@ public class VulkanLodGeneratorTest {
         }
     }
 
+    @Test
+    void testCoarsePipelineParityAndThroughput() {
+        var noiseSettingsLookup = lookup.lookupOrThrow(Registries.NOISE_SETTINGS);
+        var noiseLookup = lookup.lookupOrThrow(Registries.NOISE);
+        var biomePresetLookup = lookup.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
+        var biomeLookup = lookup.lookupOrThrow(Registries.BIOME);
+
+        DhParallelismConfig cfg = new DhParallelismConfig();
+        NoiseGeneratorSettings owSettings = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
+        RandomState owRs = RandomState.createForTesting(noiseLookup, TEST_SEED, owSettings);
+        BiomeSource owBs = MultiNoiseBiomeSource.createFromPreset(
+                biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
+        WorldShaderAssembler.CompiledDimensionShader ow = WorldShaderAssembler.assemble(
+                owSettings, owRs, owBs, true, false, cfg);
+        assertTrue(ow.hasCoarseShader(), "Overworld LOD shader must produce a lightweight Coarse shader");
+
+        // Verify Nether & End coarse shaders also compile cleanly to SPIR-V
+        NoiseGeneratorSettings netherSettings = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.NETHER).value();
+        RandomState netherRs = RandomState.createForTesting(noiseLookup, TEST_SEED, netherSettings);
+        BiomeSource netherBs = MultiNoiseBiomeSource.createFromPreset(
+                biomePresetLookup.getOrThrow(MultiNoiseBiomeSourceParameterLists.NETHER));
+        WorldShaderAssembler.CompiledDimensionShader nether = WorldShaderAssembler.assemble(
+                netherSettings, netherRs, netherBs, false, true, cfg);
+        assertTrue(nether.hasCoarseShader());
+        ByteBuffer netherCoarseSpv = GlslToSpirvCompiler.compileComputeShader(nether.coarseGlslSource(), "test_nether_coarse.comp");
+        try {
+            assertTrue(netherCoarseSpv.remaining() > 0);
+        } finally {
+            MemoryUtil.memFree(netherCoarseSpv);
+        }
+
+        NoiseGeneratorSettings endSettings = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.END).value();
+        RandomState endRs = RandomState.createForTesting(noiseLookup, TEST_SEED, endSettings);
+        BiomeSource endBs = TheEndBiomeSource.create(biomeLookup);
+        WorldShaderAssembler.CompiledDimensionShader end = WorldShaderAssembler.assemble(
+                endSettings, endRs, endBs, false, false, cfg);
+        assertTrue(end.hasCoarseShader());
+        ByteBuffer endCoarseSpv = GlslToSpirvCompiler.compileComputeShader(end.coarseGlslSource(), "test_end_coarse.comp");
+        try {
+            assertTrue(endCoarseSpv.remaining() > 0);
+        } finally {
+            MemoryUtil.memFree(endCoarseSpv);
+        }
+
+        // Verify bit-for-bit parity between Fine and Coarse Overworld shaders at Detail 3 & 4, and benchmark Coarse!
+        int[] perms = ow.noiseTable().buildPermTableArray();
+        int[] btree = ow.biomes().rTreeBufferData();
+        int[] clay = ow.materials().clayBandBlockIds();
+        ByteBuffer fineSpv = GlslToSpirvCompiler.compileComputeShader(ow.glslSource(), "test_ow_fine_cmp.comp");
+        ByteBuffer coarseSpv = GlslToSpirvCompiler.compileComputeShader(ow.coarseGlslSource(), "test_ow_coarse_cmp.comp");
+        try (VulkanComputePipeline finePipe = new VulkanComputePipeline(
+                     vulkan, fineSpv, perms, btree, clay,
+                     ow.structureAtlasData(), ow.maxStructurePieceInts(),
+                     2, 64, 16, ow.maxRunsPerColumn(), ow.paramsBufferInts());
+             VulkanComputePipeline coarsePipe = new VulkanComputePipeline(
+                     vulkan, coarseSpv, perms, btree, clay,
+                     ow.coarseStructureAtlasData(), ow.coarseMaxStructurePieceInts(),
+                     2, 64, 16, ow.coarseMaxRunsPerColumn(), ow.paramsBufferInts())) {
+
+            for (int detail : new int[]{3, 4}) {
+                int blockStep = 1 << detail;
+                int fineInts = finePipe.getIntsPerColumn();
+                int coarseInts = coarsePipe.getIntsPerColumn();
+                int[] fineSnap = new int[4096 * fineInts];
+                int[] coarseSnap = new int[4096 * coarseInts];
+
+                finePipe.dispatchAndRead(64, 1,
+                        p -> writeParams(p, ow, 0, 0, blockStep, 64, 1, 1),
+                        out -> out.get(0, fineSnap, 0, fineSnap.length));
+                coarsePipe.dispatchAndRead(64, 1,
+                        p -> writeParams(p, ow, 0, 0, blockStep, 64, 1, 1),
+                        out -> out.get(0, coarseSnap, 0, coarseSnap.length));
+
+                int matchedCols = 0;
+                for (int c = 0; c < 4096; c++) {
+                    int fc = fineSnap[c * fineInts];
+                    int cc = coarseSnap[c * coarseInts];
+                    if (fc == cc) {
+                        boolean same = true;
+                        for (int r = 0; r < fc; r++) {
+                            if (fineSnap[c * fineInts + 1 + r * 2] != coarseSnap[c * coarseInts + 1 + r * 2]
+                                    || fineSnap[c * fineInts + 2 + r * 2] != coarseSnap[c * coarseInts + 2 + r * 2]) {
+                                same = false;
+                                break;
+                            }
+                        }
+                        if (same) matchedCols++;
+                    }
+                }
+                assertEquals(4096, matchedCols, "Coarse shader must match Fine shader bit-for-bit at Detail " + detail);
+            }
+
+            System.out.println("\n=== Dedicated Coarse Pipeline Throughput (16 sections/dispatch) ===");
+            for (int detail : new int[]{3, 4, 16, 20}) {
+                int blockStep = 1 << detail;
+                dispatchParams(coarsePipe, ow, 0, 0, blockStep, 64, 4, 16);
+                int batches = (detail <= 4) ? 16 : 1;
+                long gpuNanos = 0L;
+                for (int b = 0; b < batches; b++) {
+                    int ox = b * 4 * 64 * blockStep;
+                    gpuNanos += dispatchParams(coarsePipe, ow, ox, 0, blockStep, 64, 4, 16);
+                }
+                System.out.printf(Locale.ROOT, "  Coarse Detail %d (%d sections): GPU %.2f ms%n",
+                        detail, batches * 16, gpuNanos / 1_000_000.0);
+            }
+        } finally {
+            MemoryUtil.memFree(fineSpv);
+            MemoryUtil.memFree(coarseSpv);
+        }
+    }
+
     private static boolean allHorizEmpty(
             Map<net.minecraft.core.BlockPos, BlockState> world,
             net.minecraft.core.BlockPos pos,
