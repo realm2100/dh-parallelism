@@ -233,11 +233,26 @@ public final class VulkanComputePipeline implements AutoCloseable {
             checkVk(vkAllocateDescriptorSets(device, dsAlloc, pDs), "vkAllocateDescriptorSets");
             long descriptorSet = pDs.get(0);
 
-            // Create host-mapped params, output, and optional structure-pieces buffers
+            // Create host-mapped params, output, and optional structure-pieces buffers.
+            // On discrete GPUs where HOST_CACHED memory lives in system RAM over PCIe, route shader
+            // writes to a fast DEVICE_LOCAL VRAM buffer and issue a single coalesced DMA copy back
+            // to the host-cached readback buffer (eliminates uncoalesced per-run PCIe write stalls).
             VulkanComputeContext.BufferAllocation paramsBuf = context.createHostBuffer(
                     paramsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
             VulkanComputeContext.BufferAllocation outputBuf = context.createHostBuffer(
-                    outputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+                    outputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+            VulkanComputeContext.BufferAllocation deviceOutputBuf = null;
+            if (!outputBuf.isDeviceLocal()) {
+                try {
+                    deviceOutputBuf = context.createDeviceLocalBuffer(
+                            outputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+                } catch (Throwable ignored) {
+                    // Fall back cleanly to direct host-mapped output if VRAM is constrained
+                    deviceOutputBuf = null;
+                }
+            }
+            VulkanComputeContext.BufferAllocation shaderOutputBuf =
+                    deviceOutputBuf != null ? deviceOutputBuf : outputBuf;
             VulkanComputeContext.BufferAllocation pieceBuf = hasStructureBuffers
                     ? context.createHostBuffer(pieceBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)
                     : null;
@@ -248,11 +263,11 @@ public final class VulkanComputePipeline implements AutoCloseable {
             // Bind 5 or 7 buffers to this slot's descriptor set
             VulkanComputeContext.BufferAllocation[] bufs = hasStructureBuffers
                     ? new VulkanComputeContext.BufferAllocation[]{
-                            permsBuffer, biomeTreeBuffer, clayBandsBuffer, paramsBuf, outputBuf,
+                            permsBuffer, biomeTreeBuffer, clayBandsBuffer, paramsBuf, shaderOutputBuf,
                             structureAtlasBuffer, pieceBuf
                     }
                     : new VulkanComputeContext.BufferAllocation[]{
-                            permsBuffer, biomeTreeBuffer, clayBandsBuffer, paramsBuf, outputBuf
+                            permsBuffer, biomeTreeBuffer, clayBandsBuffer, paramsBuf, shaderOutputBuf
                     };
             int bindingCount = bufs.length;
             VkDescriptorBufferInfo.Buffer bufInfos = VkDescriptorBufferInfo.calloc(bindingCount, stack);
@@ -297,7 +312,7 @@ public final class VulkanComputePipeline implements AutoCloseable {
             checkVk(vkCreateFence(device, fenceInfo, null, pFence), "vkCreateFence(slot)");
             long fence = pFence.get(0);
 
-            return new ExecutionSlot(cmdPool, cmdBuf, fence, descriptorSet, paramsBuf, outputBuf, pieceBuf);
+            return new ExecutionSlot(cmdPool, cmdBuf, fence, descriptorSet, paramsBuf, outputBuf, deviceOutputBuf, pieceBuf);
         }
     }
 
@@ -385,20 +400,63 @@ public final class VulkanComputePipeline implements AutoCloseable {
                     int groupsXY = (widthCols + workgroupSize - 1) / workgroupSize;
                     vkCmdDispatch(slot.commandBuffer, groupsXY, groupsXY, tileCount);
 
-                    // Memory barrier ensuring compute shader writes are visible to host readback
-                    VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack)
-                            .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
-                            .srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT)
-                            .dstAccessMask(VK_ACCESS_HOST_READ_BIT);
-                    vkCmdPipelineBarrier(
-                            slot.commandBuffer,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                            VK_PIPELINE_STAGE_HOST_BIT,
-                            0,
-                            barrier,
-                            null,
-                            null
-                    );
+                    if (slot.deviceOutputBuffer != null) {
+                        // GPU-local barrier -> single coalesced DMA copy of only the active tiles -> host barrier
+                        VkMemoryBarrier.Buffer toCopy = VkMemoryBarrier.calloc(1, stack)
+                                .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+                                .srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT)
+                                .dstAccessMask(VK_ACCESS_TRANSFER_READ_BIT);
+                        vkCmdPipelineBarrier(
+                                slot.commandBuffer,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                0,
+                                toCopy,
+                                null,
+                                null
+                        );
+
+                        long activeBytes = (long) tileCount * widthCols * widthCols * intsPerColumn * Integer.BYTES;
+                        VkBufferCopy.Buffer copyRegion = VkBufferCopy.calloc(1, stack)
+                                .srcOffset(0L)
+                                .dstOffset(0L)
+                                .size(Math.min(activeBytes, slot.outputBuffer.sizeBytes()));
+                        vkCmdCopyBuffer(
+                                slot.commandBuffer,
+                                slot.deviceOutputBuffer.buffer(),
+                                slot.outputBuffer.buffer(),
+                                copyRegion
+                        );
+
+                        VkMemoryBarrier.Buffer toHost = VkMemoryBarrier.calloc(1, stack)
+                                .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+                                .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
+                                .dstAccessMask(VK_ACCESS_HOST_READ_BIT);
+                        vkCmdPipelineBarrier(
+                                slot.commandBuffer,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_HOST_BIT,
+                                0,
+                                toHost,
+                                null,
+                                null
+                        );
+                    } else {
+                        // Unified-memory GPU: direct compute-to-host barrier with zero copy
+                        VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack)
+                                .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+                                .srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT)
+                                .dstAccessMask(VK_ACCESS_HOST_READ_BIT);
+                        vkCmdPipelineBarrier(
+                                slot.commandBuffer,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_HOST_BIT,
+                                0,
+                                barrier,
+                                null,
+                                null
+                        );
+                    }
 
                     checkVk(vkEndCommandBuffer(slot.commandBuffer), "vkEndCommandBuffer");
 
@@ -476,6 +534,9 @@ public final class VulkanComputePipeline implements AutoCloseable {
                 vkDestroyCommandPool(device, slot.commandPool, null);
                 slot.paramsBuffer.close();
                 slot.outputBuffer.close();
+                if (slot.deviceOutputBuffer != null) {
+                    slot.deviceOutputBuffer.close();
+                }
                 if (slot.structurePiecesBuffer != null) {
                     slot.structurePiecesBuffer.close();
                 }
@@ -504,6 +565,7 @@ public final class VulkanComputePipeline implements AutoCloseable {
             long descriptorSet,
             VulkanComputeContext.BufferAllocation paramsBuffer,
             VulkanComputeContext.BufferAllocation outputBuffer,
+            VulkanComputeContext.BufferAllocation deviceOutputBuffer,
             VulkanComputeContext.BufferAllocation structurePiecesBuffer
     ) {}
 }

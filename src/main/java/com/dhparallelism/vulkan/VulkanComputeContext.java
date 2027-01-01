@@ -76,9 +76,9 @@ public final class VulkanComputeContext implements AutoCloseable {
             VkApplicationInfo appInfo = VkApplicationInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_APPLICATION_INFO)
                     .pApplicationName(stack.UTF8("DH Parallelism"))
-                    .applicationVersion(VK_MAKE_VERSION(4, 1, 0))
+                    .applicationVersion(VK_MAKE_VERSION(4, 2, 0))
                     .pEngineName(stack.UTF8("DH Parallelism Compute"))
-                    .engineVersion(VK_MAKE_VERSION(4, 1, 0))
+                    .engineVersion(VK_MAKE_VERSION(4, 2, 0))
                     .apiVersion(VK_API_VERSION_1_1);
 
             VkInstanceCreateInfo createInfo = VkInstanceCreateInfo.calloc(stack)
@@ -529,6 +529,8 @@ public final class VulkanComputeContext implements AutoCloseable {
                 int required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
                 int preferred = preferCached ? (required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : required;
                 int memType = findMemoryType(memReqs.memoryTypeBits(), required, preferred);
+                boolean isDeviceLocal = (memoryProperties.memoryTypes(memType).propertyFlags()
+                        & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
 
                 VkMemoryAllocateInfo allocInfo = VkMemoryAllocateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
@@ -545,7 +547,7 @@ public final class VulkanComputeContext implements AutoCloseable {
                 checkVk(vkMapMemory(device, memory, 0, allocSize, 0, pMapped), "vkMapMemory");
                 long mappedAddr = pMapped.get(0);
 
-                return new BufferAllocation(device, buffer, memory, allocSize, mappedAddr);
+                return new BufferAllocation(device, buffer, memory, allocSize, mappedAddr, isDeviceLocal);
             } catch (Throwable t) {
                 vkDestroyBuffer(device, buffer, null);
                 if (memory != VK_NULL_HANDLE) {
@@ -589,7 +591,7 @@ public final class VulkanComputeContext implements AutoCloseable {
                 memory = pMemory.get(0);
 
                 checkVk(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory(deviceLocal)");
-                return new BufferAllocation(device, buffer, memory, allocSize, MemoryUtil.NULL);
+                return new BufferAllocation(device, buffer, memory, allocSize, MemoryUtil.NULL, true);
             } catch (Throwable t) {
                 vkDestroyBuffer(device, buffer, null);
                 if (memory != VK_NULL_HANDLE) {
@@ -740,14 +742,20 @@ public final class VulkanComputeContext implements AutoCloseable {
         private final long memory;
         private final long sizeBytes;
         private final long mappedAddress;
+        private final boolean deviceLocal;
         private boolean closed = false;
 
-        BufferAllocation(VkDevice device, long buffer, long memory, long sizeBytes, long mappedAddress) {
+        BufferAllocation(VkDevice device, long buffer, long memory, long sizeBytes, long mappedAddress, boolean deviceLocal) {
             this.device = device;
             this.buffer = buffer;
             this.memory = memory;
             this.sizeBytes = sizeBytes;
             this.mappedAddress = mappedAddress;
+            this.deviceLocal = deviceLocal;
+        }
+
+        public boolean isDeviceLocal() {
+            return deviceLocal;
         }
 
         public long buffer() {

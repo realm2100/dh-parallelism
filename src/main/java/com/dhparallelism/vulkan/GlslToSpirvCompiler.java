@@ -41,7 +41,7 @@ public final class GlslToSpirvCompiler {
     private GlslToSpirvCompiler() {}
 
     public static ByteBuffer compileComputeShader(String glslSource, String debugName) {
-        return compileComputeShader(glslSource, debugName, OptLevel.SIZE);
+        return compileComputeShader(glslSource, debugName, OptLevel.PERFORMANCE);
     }
 
     public static ByteBuffer compileComputeShader(String glslSource, String debugName, boolean optimize) {

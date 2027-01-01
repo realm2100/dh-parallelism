@@ -41,11 +41,12 @@ public final class DhParallelismConfig {
     /** -1 = auto-select best discrete GPU, otherwise explicit Vulkan physical device index (JSON-only). */
     public volatile int preferredGpuIndex = -1;
     /**
-     * Frame-friendly GPU pacing preset (paired with the automatic Frame-Time Governor except in UNLIMITED):
-     *  - "SMOOTH":    30% GPU duty cycle, max 4 tiles/dispatch
-     *  - "BALANCED":  60% GPU duty cycle, max 8 tiles/dispatch (default)
-     *  - "FAST":      85% GPU duty cycle, max 12 tiles/dispatch
-     *  - "UNLIMITED": 100% GPU duty cycle, max 16 tiles/dispatch, governor bypassed
+     * Frame-friendly GPU pacing preset (paired with the automatic Frame-Time Governor except in UNLIMITED).
+     * Duty percentages are Vulkan compute share (sized to leave headroom for Minecraft + DH OpenGL rendering):
+     *  - "SMOOTH":    20% Vulkan duty cycle, max 2 tiles/dispatch (~50-55% total GPU)
+     *  - "BALANCED":  35% Vulkan duty cycle, max 4 tiles/dispatch (~65-70% total GPU, default)
+     *  - "FAST":      65% Vulkan duty cycle, max 8 tiles/dispatch (~90-95% total GPU)
+     *  - "UNLIMITED": 100% Vulkan duty cycle, max 16 tiles/dispatch, governor bypassed
      */
     public volatile String gpuThrottleMode = "BALANCED";
     /**
@@ -114,27 +115,27 @@ public final class DhParallelismConfig {
     public int getThrottleDutyCyclePercent() {
         String mode = gpuThrottleMode;
         return switch (mode != null ? mode : "BALANCED") {
-            case "SMOOTH" -> 30;
-            case "FAST" -> 85;
+            case "SMOOTH" -> 20;
+            case "FAST" -> 65;
             case "UNLIMITED" -> 100;
-            default -> 60; // BALANCED
+            default -> 35; // BALANCED
         };
     }
 
     public int getThrottleMaxBatchTiles() {
         String mode = gpuThrottleMode;
         return switch (mode != null ? mode : "BALANCED") {
-            case "SMOOTH" -> 4;
-            case "FAST" -> 12;
+            case "SMOOTH" -> 2;
+            case "FAST" -> 8;
             case "UNLIMITED" -> 16;
-            default -> 8; // BALANCED
+            default -> 4; // BALANCED
         };
     }
 
     public long getThrottleMinCooldownMs() {
         String mode = gpuThrottleMode;
         return switch (mode != null ? mode : "BALANCED") {
-            case "SMOOTH" -> 4L;
+            case "SMOOTH" -> 2L;
             case "BALANCED" -> 1L;
             default -> 0L;
         };

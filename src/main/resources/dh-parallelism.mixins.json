@@ -11,6 +11,7 @@
     "ServerLevelModuleLodRequestStateMixin"
   ],
   "client": [
+    "client.CameraZoomOcclusionMixin",
     "client.LevelLoadingScreenMixin",
     "client.LodQuadTreeMixin",
     "client.LodRenderSectionMixin",

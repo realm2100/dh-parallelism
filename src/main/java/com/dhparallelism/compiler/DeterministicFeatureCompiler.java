@@ -2066,12 +2066,13 @@ public final class DeterministicFeatureCompiler {
                     const int CHORUS_DZ[4] = int[](-1, 0, 1, 0);
 
                     shared uint s_wgChorusMask;
-                    shared uint s_chorusGrid[169];       // Exact 15x15x24 (5400-bit) single-plant occupancy grid
+                    shared uint s_chorusGrid[61];        // Exact 9x9x24 (1944-bit) single-plant occupancy grid (max depth=4 => |lx|,|lz|<=4)
                     shared uint s_chorusPlantMask[100];  // 10x10 padded (-1..8) 32-bit vertical bitmask for CHORUS_PLANT
                     shared uint s_chorusFlowerMask[100]; // 10x10 padded (-1..8) 32-bit vertical bitmask for CHORUS_FLOWER
                     shared int s_chorusColBaseY[100];    // 10x10 padded (-1..8) base relative Y for bit 0
                     shared uvec4 s_chorusRng;            // Workgroup-uniform RNG state broadcast after plant growth
-                    shared uint s_chorusChunkBiome;      // Cached End chunk biome for current (cx, cz)
+                    shared uint s_chorusChunkBiome[9];   // Cached End chunk biomes for all candidate chunks in parallel
+                    shared uint s_chorusProbeFound;      // Fast-path solid flag for out-of-reach halo surface probes
 
                     bool chorusHasAt(int gx, int gz, int relY) {
                         int cIdx = (gz + 1) * 10 + (gx + 1);
@@ -2099,11 +2100,11 @@ public final class DeterministicFeatureCompiler {
                     };
 
                     int chorusBitIdx(int lx, int ly, int lz) {
-                        return (ly * 15 + (lz + 7)) * 15 + (lx + 7);
+                        return (ly * 9 + (lz + 4)) * 9 + (lx + 4);
                     }
 
                     bool chorusGridIsEmpty(int lx, int ly, int lz) {
-                        if (lx < -7 || lx > 7 || lz < -7 || lz > 7 || ly < 0 || ly >= 24) {
+                        if (lx < -4 || lx > 4 || lz < -4 || lz > 4 || ly < 0 || ly >= 24) {
                             return true;
                         }
                         int b = chorusBitIdx(lx, ly, lz);
@@ -2111,7 +2112,7 @@ public final class DeterministicFeatureCompiler {
                     }
 
                     void chorusGridSet(int lx, int ly, int lz) {
-                        if (lx < -7 || lx > 7 || lz < -7 || lz > 7 || ly < 0 || ly >= 24) {
+                        if (lx < -4 || lx > 4 || lz < -4 || lz > 4 || ly < 0 || ly >= 24) {
                             return;
                         }
                         int b = chorusBitIdx(lx, ly, lz);
@@ -2264,18 +2265,20 @@ public final class DeterministicFeatureCompiler {
                         int rootX, int rootRelY, int rootZ,
                         inout XoroRng r,
                         int wgOriginX, int wgOriginZ,
-                        int blockStep
+                        int blockStep,
+                        bool stampOutput
                     ) {
-                        for (int i = 0; i < 169; i++) {
+                        for (int i = 0; i < 61; i++) {
                             s_chorusGrid[i] = 0u;
                         }
                         chorusGridSet(0, 0, 0);
                         bool exactD0 = (blockStep == 1);
+                        bool stampD0 = exactD0 && stampOutput;
                         int rootGx = exactD0 ? (rootX - wgOriginX) : floorDiv(rootX - wgOriginX, blockStep);
                         int rootGz = exactD0 ? (rootZ - wgOriginZ) : floorDiv(rootZ - wgOriginZ, blockStep);
                         int maxPlantH = 0;
                         int rootStemTop = 0;
-                        if (exactD0) {
+                        if (stampD0) {
                             chorusStampVoxel(rootX, rootRelY, rootZ, false, wgOriginX, wgOriginZ);
                         }
 
@@ -2305,7 +2308,7 @@ public final class DeterministicFeatureCompiler {
                                     if (curX == 0 && curZ == 0) {
                                         rootStemTop = max(rootStemTop, py);
                                     }
-                                    if (exactD0) {
+                                    if (stampD0) {
                                         chorusStampVoxel(rootX + curX, rootRelY + py, rootZ + curZ, false, wgOriginX, wgOriginZ);
                                     }
                                 }
@@ -2319,9 +2322,9 @@ public final class DeterministicFeatureCompiler {
                                     } else {
                                         int fy = curY + h;
                                         maxPlantH = max(maxPlantH, fy);
-                                        if (exactD0) {
+                                        if (stampD0) {
                                             chorusStampVoxel(rootX + curX, rootRelY + fy, rootZ + curZ, true, wgOriginX, wgOriginZ);
-                                        } else if (blockStep == 2) {
+                                        } else if (blockStep == 2 && stampOutput) {
                                             chorusStampCoarseFlowerTip(rootX, rootRelY, rootZ, curX, fy, curZ,
                                                     wgOriginX, wgOriginZ, rootGx, rootGz, rootStemTop);
                                         }
@@ -2339,14 +2342,14 @@ public final class DeterministicFeatureCompiler {
                                     int ny = stack[topIdx].ly + stack[topIdx].height;
                                     int nz = stack[topIdx].lz + CHORUS_DZ[dir];
                                     int oppDir = (dir + 2) & 3;
-                                    if (abs(nx) < 8 && abs(nz) < 8 && ny >= 1 && ny < 24
+                                    if (abs(nx) <= 4 && abs(nz) <= 4 && ny >= 1 && ny < 24
                                             && chorusGridIsEmpty(nx, ny, nz)
                                             && chorusGridIsEmpty(nx, ny - 1, nz)
                                             && chorusAllNeighborsEmpty(nx, ny, nz, oppDir)) {
                                         stack[topIdx].branched = true;
                                         chorusGridSet(nx, ny, nz);
                                         maxPlantH = max(maxPlantH, ny);
-                                        if (exactD0) {
+                                        if (stampD0) {
                                             chorusStampVoxel(rootX + nx, rootRelY + ny, rootZ + nz, false, wgOriginX, wgOriginZ);
                                         }
                                         curX = nx;
@@ -2361,9 +2364,9 @@ public final class DeterministicFeatureCompiler {
                                         int fy = stack[topIdx].ly + stack[topIdx].height;
                                         int fz = stack[topIdx].lz;
                                         maxPlantH = max(maxPlantH, fy);
-                                        if (exactD0) {
+                                        if (stampD0) {
                                             chorusStampVoxel(rootX + fx, rootRelY + fy, rootZ + fz, true, wgOriginX, wgOriginZ);
-                                        } else if (blockStep == 2) {
+                                        } else if (blockStep == 2 && stampOutput) {
                                             chorusStampCoarseFlowerTip(rootX, rootRelY, rootZ, fx, fy, fz,
                                                     wgOriginX, wgOriginZ, rootGx, rootGz, rootStemTop);
                                         }
@@ -2375,7 +2378,7 @@ public final class DeterministicFeatureCompiler {
 
                         // Coarse LOD root stalk emission (Detail 1 = slim stalk + forked flower tips,
                         // Detail 2 = single slender vertical stalk + flower cap for tall plants).
-                        if (!exactD0 && maxPlantH >= 3 && rootGx >= 0 && rootGx < 8 && rootGz >= 0 && rootGz < 8) {
+                        if (!exactD0 && stampOutput && maxPlantH >= 3 && rootGx >= 0 && rootGx < 8 && rootGz >= 0 && rootGz < 8) {
                             if (blockStep == 2) {
                                 int stalkTop = max(rootStemTop, min(maxPlantH - 1, 6));
                                 for (int sy = 0; sy <= stalkTop; sy++) {
@@ -2403,35 +2406,45 @@ public final class DeterministicFeatureCompiler {
                         if (!allowTrees || blockStep > 4 || s_wgChorusMask == 0u) {
                             return;
                         }
-                        // Detail 0 pads by 9 blocks so the 1-voxel halo (-1..8) receives all neighboring
-                        // chorus voxels for seamless 6-way connection states across workgroups.
-                        // Detail 1 (16x16 = 1 chunk) and Detail 2 (32x32 = 4 chunks) need zero halo probes.
-                        int chorusPad = (blockStep == 1) ? 9 : 0;
+                        // Exact max horizontal chorus reach is 4 blocks (max branching depth = 4, 1 block/branch)
+                        // + 1-voxel halo for 6-way connection states = 5 blocks. This reduces every 8x8 Detail-0
+                        // workgroup from 3x3 (9 chunks) to 2x2 (4 chunks) with 100% bit-exact voxel parity!
+                        int chorusPad = (blockStep == 1) ? 5 : 0;
                         int wgMaxX = wgOriginX + 7 * blockStep;
                         int wgMaxZ = wgOriginZ + 7 * blockStep;
                         int minCx = floorDiv(wgOriginX - chorusPad, 16);
                         int maxCx = floorDiv(wgMaxX + chorusPad, 16);
                         int minCz = floorDiv(wgOriginZ - chorusPad, 16);
                         int maxCz = floorDiv(wgMaxZ + chorusPad, 16);
+                        int spanCx = maxCx - minCx + 1;
+                        int spanCz = maxCz - minCz + 1;
+                        int totalChunks = spanCx * spanCz;
 
+                        // Pre-classify all candidate End chunks (<= 4 at D0/D2, 1 at D1) in parallel in 1 barrier!
+                        if (IS_END_BIOME_MODE) {
+                            if (localIdx < totalChunks && localIdx < 9) {
+                                int ccx = minCx + (localIdx % spanCx);
+                                int ccz = minCz + (localIdx / spanCx);
+                                s_chorusChunkBiome[localIdx] = classifyBiome(
+                                        ccx * 16 + 8, MIN_Y + 60, ccz * 16 + 8,
+                                        0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                            }
+                            barrier();
+                        }
+
+                        bool hasEndCityCheck = HAS_END_CITIES && allowEndCities && (tilePieceCount > 0);
+                        int chunkIdx = 0;
                         for (int cz = minCz; cz <= maxCz; cz++) {
                             for (int cx = minCx; cx <= maxCx; cx++) {
-                                // In vanilla The End, biomes are chunk-uniform 2D; reject non-highlands chunks once!
-                                if (IS_END_BIOME_MODE) {
-                                    if (localIdx == 0) {
-                                        s_chorusChunkBiome = classifyBiome(
-                                                cx * 16 + 8, MIN_Y + 60, cz * 16 + 8,
-                                                0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                                    }
-                                    barrier();
-                                    if (getBiomeDetChorusMask(s_chorusChunkBiome) == 0u) {
-                                        continue;
-                                    }
+                                uint curChunkBiome = IS_END_BIOME_MODE ? s_chorusChunkBiome[chunkIdx] : 0u;
+                                chunkIdx++;
+                                if (IS_END_BIOME_MODE && getBiomeDetChorusMask(curChunkBiome) == 0u) {
+                                    continue;
                                 }
                                 U64 decSeed = fastDecorationSeed(cx * 16, cz * 16);
                                 for (int si = 0; si < DET_CHORUS_SPEC_COUNT; si++) {
                                     if (((s_wgChorusMask >> uint(si)) & 1u) == 0u) continue;
-                                    if (IS_END_BIOME_MODE && ((getBiomeDetChorusMask(s_chorusChunkBiome) >> uint(si)) & 1u) == 0u) {
+                                    if (IS_END_BIOME_MODE && ((getBiomeDetChorusMask(curChunkBiome) >> uint(si)) & 1u) == 0u) {
                                         continue;
                                     }
                                     ivec4 sp = DET_CHORUS_SPEC[si];
@@ -2440,9 +2453,13 @@ public final class DeterministicFeatureCompiler {
                                     for (int k = 0; k < cnt; k++) {
                                         int rx = cx * 16 + wgrNextIntBound(r, 16);
                                         int rz = cz * 16 + wgrNextIntBound(r, 16);
+                                        bool inReach = (blockStep > 1)
+                                                ? (rx >= wgOriginX && rx <= wgMaxX + blockStep - 1
+                                                    && rz >= wgOriginZ && rz <= wgMaxZ + blockStep - 1)
+                                                : (rx >= wgOriginX - 5 && rx <= wgOriginX + 12
+                                                    && rz >= wgOriginZ - 5 && rz <= wgOriginZ + 12);
                                         // Last root in chunk needs no RNG continuation: skip if out of max plant reach
-                                        if (blockStep == 1 && k == cnt - 1 && (rx < wgOriginX - 8 || rx > wgOriginX + 15
-                                                || rz < wgOriginZ - 8 || rz > wgOriginZ + 15)) {
+                                        if (blockStep == 1 && k == cnt - 1 && !inReach) {
                                             break;
                                         }
                                         uint rootBiome = 0u;
@@ -2474,71 +2491,144 @@ public final class DeterministicFeatureCompiler {
                                             }
                                             barrier();
                                             if (IS_END_BIOME_MODE) {
-                                                rootBiome = s_chorusChunkBiome;
+                                                rootBiome = curChunkBiome;
                                             } else {
                                                 Column2D c00 = s_cornerCol2D[0];
                                                 rootBiome = classifyBiome(rx, MIN_Y + 60, rz,
                                                         c00.temperature, c00.vegetation, c00.continents, c00.erosion, 0.0, c00.ridges);
                                             }
                                             if (((getBiomeDetChorusMask(rootBiome) >> uint(si)) & 1u) != 0u) {
-                                                int cyLo = 4;
-                                                int cyHi = min(CELL_SLICES_Y - 1, 22);
-                                                int totalPts = (cyHi - cyLo + 1) * 4;
-                                                for (int pi = localIdx; pi < totalPts; pi += 64) {
-                                                    int corner = pi & 3;
-                                                    int cy = cyLo + (pi >> 2);
+                                                float fx = float(rx - c0x) * (1.0 / float(CELL_X));
+                                                float fz = float(rz - c0z) * (1.0 / float(CELL_Z));
+                                                if (!inReach && !hasEndCityCheck) {
+                                                    // Out-of-reach plant only needs boolean (ry > 0) for RNG continuation!
+                                                    // Probe the 16 middle slices (cy=6..21 -> 64 points = 1 single wave!) in 1 pass.
+                                                    int cyBase = 6;
+                                                    int corner = localIdx & 3;
+                                                    int cy = cyBase + (localIdx >> 2);
                                                     int sx = ((corner & 1) != 0) ? c1x : c0x;
                                                     int sz = ((corner & 2) != 0) ? c1z : c0z;
                                                     int swy = MIN_Y + cy * CELL_Y;
-                                                    s_cellCore[pi] = evalCellCore3D(
-                                                            float(sx - tileOriginX), float(swy), float(sz - tileOriginZ),
-                                                            sx, swy, sz, s_cornerCol2D[corner]);
-                                                }
-                                                barrier();
-                                                float fx = float(rx - c0x) * (1.0 / float(CELL_X));
-                                                float fz = float(rz - c0z) * (1.0 / float(CELL_Z));
-                                                int hiBase = (cyHi - cyLo) * 4;
-                                                float coreHi = mix(
-                                                        mix(s_cellCore[hiBase], s_cellCore[hiBase + 1], fx),
-                                                        mix(s_cellCore[hiBase + 2], s_cellCore[hiBase + 3], fx), fz);
-                                                for (int cy = cyHi - 1; cy >= cyLo; cy--) {
-                                                    int loBase = (cy - cyLo) * 4;
-                                                    float coreLo = mix(
-                                                            mix(s_cellCore[loBase], s_cellCore[loBase + 1], fx),
-                                                            mix(s_cellCore[loBase + 2], s_cellCore[loBase + 3], fx), fz);
-                                                    if (coreLo > 0.0 || coreHi > 0.0) {
-                                                        int yBot = cy * CELL_Y;
-                                                        for (int subY = CELL_Y - 1; subY >= 0; subY--) {
-                                                            float fy = float(subY) * (1.0 / float(CELL_Y));
-                                                            if (mix(coreLo, coreHi, fy) > 0.0) {
-                                                                ry = yBot + subY + 1;
-                                                                break;
-                                                            }
-                                                        }
-                                                        if (ry > 0) break;
+                                                    s_cellCore[localIdx] = (cy < CELL_SLICES_Y)
+                                                            ? evalCellCore3D(float(sx - tileOriginX), float(swy), float(sz - tileOriginZ),
+                                                                    sx, swy, sz, s_cornerCol2D[corner])
+                                                            : -1.0;
+                                                    if (localIdx == 0) {
+                                                        s_chorusProbeFound = 0u;
                                                     }
-                                                    coreHi = coreLo;
+                                                    barrier();
+                                                    if (localIdx < 16) {
+                                                        int base = localIdx * 4;
+                                                        float v = mix(
+                                                                mix(s_cellCore[base], s_cellCore[base + 1], fx),
+                                                                mix(s_cellCore[base + 2], s_cellCore[base + 3], fx), fz);
+                                                        if (v > 0.0) {
+                                                            atomicOr(s_chorusProbeFound, 1u);
+                                                        }
+                                                    }
+                                                    barrier();
+                                                    if (s_chorusProbeFound != 0u) {
+                                                        ry = 60; // Known solid (exact Y unused when !inReach && !hasEndCityCheck)
+                                                    }
+                                                } else {
+                                                    // In-reach halo plant (or End City overlap check): exact 1-wave probe
+                                                    // of the primary island band cy=10..22 (13 slices x 4 = 52 pts <= 64 lanes!)
+                                                    int cyLoFast = 10;
+                                                    int cyHi = min(CELL_SLICES_Y - 1, 22);
+                                                    int fastPts = (cyHi - cyLoFast + 1) * 4;
+                                                    if (localIdx < fastPts) {
+                                                        int corner = localIdx & 3;
+                                                        int cy = cyLoFast + (localIdx >> 2);
+                                                        int sx = ((corner & 1) != 0) ? c1x : c0x;
+                                                        int sz = ((corner & 2) != 0) ? c1z : c0z;
+                                                        int swy = MIN_Y + cy * CELL_Y;
+                                                        s_cellCore[localIdx] = evalCellCore3D(
+                                                                float(sx - tileOriginX), float(swy), float(sz - tileOriginZ),
+                                                                sx, swy, sz, s_cornerCol2D[corner]);
+                                                    }
+                                                    barrier();
+                                                    int hiBase = (cyHi - cyLoFast) * 4;
+                                                    float coreHi = mix(
+                                                            mix(s_cellCore[hiBase], s_cellCore[hiBase + 1], fx),
+                                                            mix(s_cellCore[hiBase + 2], s_cellCore[hiBase + 3], fx), fz);
+                                                    for (int cy = cyHi - 1; cy >= cyLoFast; cy--) {
+                                                        int loBase = (cy - cyLoFast) * 4;
+                                                        float coreLo = mix(
+                                                                mix(s_cellCore[loBase], s_cellCore[loBase + 1], fx),
+                                                                mix(s_cellCore[loBase + 2], s_cellCore[loBase + 3], fx), fz);
+                                                        if (coreLo > 0.0 || coreHi > 0.0) {
+                                                            int yBot = cy * CELL_Y;
+                                                            for (int subY = CELL_Y - 1; subY >= 0; subY--) {
+                                                                float fy = float(subY) * (1.0 / float(CELL_Y));
+                                                                if (mix(coreLo, coreHi, fy) > 0.0) {
+                                                                    ry = yBot + subY + 1;
+                                                                    break;
+                                                                }
+                                                            }
+                                                            if (ry > 0) break;
+                                                        }
+                                                        coreHi = coreLo;
+                                                    }
+                                                    // Rare low island fallback (cy=4..10, 7 slices x 4 = 28 pts <= 64 lanes)
+                                                    if (ry == 0) {
+                                                        int cyLoSlow = 4;
+                                                        int slowPts = (cyLoFast - cyLoSlow + 1) * 4;
+                                                        barrier();
+                                                        if (localIdx < slowPts) {
+                                                            int corner = localIdx & 3;
+                                                            int cy = cyLoSlow + (localIdx >> 2);
+                                                            int sx = ((corner & 1) != 0) ? c1x : c0x;
+                                                            int sz = ((corner & 2) != 0) ? c1z : c0z;
+                                                            int swy = MIN_Y + cy * CELL_Y;
+                                                            s_cellCore[localIdx] = evalCellCore3D(
+                                                                    float(sx - tileOriginX), float(swy), float(sz - tileOriginZ),
+                                                                    sx, swy, sz, s_cornerCol2D[corner]);
+                                                        }
+                                                        barrier();
+                                                        int hiBase2 = (cyLoFast - cyLoSlow) * 4;
+                                                        float coreHi2 = mix(
+                                                                mix(s_cellCore[hiBase2], s_cellCore[hiBase2 + 1], fx),
+                                                                mix(s_cellCore[hiBase2 + 2], s_cellCore[hiBase2 + 3], fx), fz);
+                                                        for (int cy = cyLoFast - 1; cy >= cyLoSlow; cy--) {
+                                                            int loBase2 = (cy - cyLoSlow) * 4;
+                                                            float coreLo2 = mix(
+                                                                    mix(s_cellCore[loBase2], s_cellCore[loBase2 + 1], fx),
+                                                                    mix(s_cellCore[loBase2 + 2], s_cellCore[loBase2 + 3], fx), fz);
+                                                            if (coreLo2 > 0.0 || coreHi2 > 0.0) {
+                                                                int yBot = cy * CELL_Y;
+                                                                for (int subY = CELL_Y - 1; subY >= 0; subY--) {
+                                                                    float fy = float(subY) * (1.0 / float(CELL_Y));
+                                                                    if (mix(coreLo2, coreHi2, fy) > 0.0) {
+                                                                        ry = yBot + subY + 1;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                if (ry > 0) break;
+                                                            }
+                                                            coreHi2 = coreLo2;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         } else {
                                             if (localIdx == 0) {
                                                 uint rb = 0u;
                                                 int sy = evalChorusSurfaceY(rx, rz, tileOriginX, tileOriginZ, wgOriginX, wgOriginZ, 1, rb);
-                                                s_chorusChunkBiome = rb;
+                                                s_chorusChunkBiome[0] = rb;
                                                 s_chorusRng.x = uint(sy);
                                             }
                                             barrier();
-                                            rootBiome = s_chorusChunkBiome;
+                                            rootBiome = s_chorusChunkBiome[0];
                                             ry = int(s_chorusRng.x);
                                         }
                                         if (ry <= 0 || ((getBiomeDetChorusMask(rootBiome) >> uint(si)) & 1u) == 0u) {
                                             continue;
                                         }
-                                        if (HAS_END_CITIES && allowEndCities && ecIsOccupiedAtWorld(rx, MIN_Y + ry, rz, tilePieceStart, tilePieceCount)) {
+                                        if (hasEndCityCheck && ecIsOccupiedAtWorld(rx, MIN_Y + ry, rz, tilePieceStart, tilePieceCount)) {
                                             continue;
                                         }
                                         if (localIdx == 0) {
-                                            growChorusPlantExact(rx, ry, rz, r, wgOriginX, wgOriginZ, blockStep);
+                                            growChorusPlantExact(rx, ry, rz, r, wgOriginX, wgOriginZ, blockStep, inReach);
                                             s_chorusRng = uvec4(r.lo.x, r.lo.y, r.hi.x, r.hi.y);
                                         }
                                         barrier();

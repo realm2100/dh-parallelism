@@ -3,7 +3,10 @@ package com.dhparallelism.mixin.client;
 import com.dhparallelism.DhParallelismMod;
 import com.dhparallelism.client.LodRenderSectionEmptyState;
 import com.dhparallelism.config.DhParallelismConfig;
+import com.dhparallelism.generator.LodQuadTreeSelectiveReload;
+import com.dhparallelism.generator.VirtualLodService;
 import com.dhparallelism.generator.WorldGeneratorManager;
+import com.seibel.distanthorizons.core.file.fullDatafile.V2.FullDataSourceProviderV2;
 import com.seibel.distanthorizons.core.pos.DhSectionPos;
 import com.seibel.distanthorizons.core.pos.blockPos.DhBlockPos2D;
 import com.seibel.distanthorizons.core.render.CameraZoom;
@@ -24,6 +27,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Client QuadTree enhancements for Distant Horizons:
@@ -36,7 +41,18 @@ import java.util.HashSet;
  * </ol>
  */
 @Mixin(value = LodQuadTree.class, remap = false)
-public abstract class LodQuadTreeMixin {
+public abstract class LodQuadTreeMixin implements LodQuadTreeSelectiveReload {
+
+    @Shadow
+    @Final
+    private FullDataSourceProviderV2 fullDataSourceProvider;
+
+    @Shadow
+    @Final
+    private ReentrantLock treeTickLock;
+
+    @Shadow
+    private int waitingRenderLoadCount;
 
     @Shadow
     @Final
@@ -79,6 +95,63 @@ public abstract class LodQuadTreeMixin {
         if (this.dhParallelism$suppressedEmptyLeaves != null) {
             this.dhParallelism$suppressedEmptyLeaves.clear();
         }
+    }
+
+    /**
+     * Defers Distant Horizons render-section loading while DH Parallelism is actively compiling
+     * the Vulkan compute shader for this dimension so DH does not waste CPU meshing throwaway
+     * SQLite/0-vertex LOD buffers that would immediately be discarded once the shader finishes.
+     */
+    @Inject(
+            method = "loadQueuedSections(Lcom/seibel/distanthorizons/core/pos/blockPos/DhBlockPos2D;Ljava/util/HashSet;)V",
+            at = @At("HEAD"),
+            cancellable = true
+    )
+    private void dhParallelism$deferLoadsWhileCompiling(
+            DhBlockPos2D targetPos,
+            HashSet<LodRenderSection> loadSections,
+            CallbackInfo ci
+    ) {
+        if (this.fullDataSourceProvider == null) {
+            return;
+        }
+        String dimId = VirtualLodService.resolveDimensionId(this.fullDataSourceProvider);
+        if (WorldGeneratorManager.isDimensionCompiling(dimId)) {
+            this.waitingRenderLoadCount = (loadSections != null ? loadSections.size() : 0)
+                    + (this.tickNodeHolder != null ? this.tickNodeHolder.getWaitingForParentCount() : 0);
+            ci.cancel();
+        }
+    }
+
+    @Override
+    public int dhParallelism$reloadNonCompleteLightSections(VirtualLodService service) {
+        int queued = 0;
+        this.treeTickLock.lock();
+        try {
+            LodQuadTree self = (LodQuadTree) (Object) this;
+            Iterator<QuadNode<LodRenderSection>> it = self.nodeIterator();
+            while (it.hasNext()) {
+                QuadNode<LodRenderSection> node = it.next();
+                if (node == null || node.value == null) {
+                    continue;
+                }
+                LodRenderSection section = node.value;
+                if (!section.canRender() && !section.gpuUploadInProgress()) {
+                    continue;
+                }
+                if (service != null
+                        && !dhParallelism$isEmptySection(section)
+                        && service.isCompleteLightInSqlite(this.fullDataSourceProvider, node.sectionPos)) {
+                    // Already rendered from complete visited SQLite LIGHT data: leave VBO untouched
+                    continue;
+                }
+                self.queuePosToReload(node.sectionPos);
+                queued++;
+            }
+        } finally {
+            this.treeTickLock.unlock();
+        }
+        return queued;
     }
 
     @Inject(

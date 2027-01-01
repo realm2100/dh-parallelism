@@ -838,11 +838,11 @@ public final class ClientMultiplayerLodManager {
                 IDhApiLevelWrapper levelWrapper = dhLevel.getLevelWrapper();
                 generator = new GpuLodWorldGenerator(
                         "client:" + dimId, levelWrapper, compiled, vk, config, manager.getMetrics());
-                WorldGeneratorManager.endCompileStatus();
 
                 WorkerSession session = new WorkerSession(epoch, serverKey, dimId, seed, dhLevel, generator);
                 synchronized (ClientMultiplayerLodManager.this) {
                     if (epoch != sessionEpoch.get()) {
+                        WorldGeneratorManager.endCompileStatus(dimId);
                         generator.close();
                         return;
                     }
@@ -853,18 +853,19 @@ public final class ClientMultiplayerLodManager {
                     manager.registerClientVirtualGenerator(dimId, generator);
                 }
 
+                // Clear compile-defer flag AFTER generator is registered so DH's next QuadTree tick
+                // immediately serves all deferred sections from Vulkan without falling through to SQLite.
+                WorldGeneratorManager.endCompileStatus(dimId);
+
                 manager.getVirtualLodService().clearCacheForDimension(dimId);
-                try {
-                    dhLevel.clearRenderCache(true);
-                } catch (Throwable ignored) {
-                }
+                WorldGeneratorManager.reloadNonCompleteLightSections(dhLevel, manager.getVirtualLodService());
 
                 double compileSec = (System.nanoTime() - compileStartNanos) / 1_000_000_000.0;
                 DhParallelismMod.LOGGER.info(
                         "Started client-side multiplayer Virtual GPU LOD generator for {} on {} in {}s (seed={})",
                         dimId, vk.getDeviceName(), String.format(Locale.ROOT, "%.1f", compileSec), seed);
             } catch (Throwable t) {
-                WorldGeneratorManager.endCompileStatus();
+                WorldGeneratorManager.endCompileStatus(dimId);
                 if (epoch == sessionEpoch.get()) {
                     multiplayerWorkerStarting = false;
                 }

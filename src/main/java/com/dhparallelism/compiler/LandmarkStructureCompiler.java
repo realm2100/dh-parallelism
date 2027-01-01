@@ -627,6 +627,131 @@ public final class LandmarkStructureCompiler {
         }
 
         /**
+         * Pre-populates thread-safe region caches for a single tile outside the Vulkan dispatch lock.
+         */
+        public void prewarmTileRegions(
+                int tileMinX,
+                int tileMinZ,
+                int blockStep,
+                int gridWidth,
+                int enabledFamilyMask
+        ) {
+            prewarmBatchRegions(
+                    new int[]{tileMinX}, new int[]{tileMinZ}, new int[]{blockStep},
+                    gridWidth, 1, enabledFamilyMask, null);
+        }
+
+        /**
+         * Collects only uncached {@code (provider, rx, rz)} region misses across an entire tile batch
+         * (zero allocations on warm hits), deduplicates shared regions across adjacent tiles (e.g.
+         * 5-tile zoom neighborhoods), and solves all cold misses in parallel on {@code executor}.
+         */
+        public void prewarmBatchRegions(
+                int[] tileMinX,
+                int[] tileMinZ,
+                int[] blockStep,
+                int gridWidth,
+                int tileCount,
+                int enabledFamilyMask,
+                java.util.concurrent.Executor executor
+        ) {
+            if (enabledFamilyMask == 0 || tileCount <= 0) {
+                return;
+            }
+            record ColdRegionTask(StructureSetProvider provider, int rx, int rz) {}
+            List<ColdRegionTask> coldTasks = null;
+            HashSet<Long> seenKeys = null;
+
+            for (int pi = 0; pi < providers.size(); pi++) {
+                StructureSetProvider provider = providers.get(pi);
+                if ((provider.enableMask() & enabledFamilyMask) == 0) {
+                    continue;
+                }
+                int maxStep = Math.min(MAX_STRUCTURE_BLOCK_STEP, provider.maxBlockStep());
+                int spacing = provider.spacingChunks();
+                int reach = provider.maxReachBlocks();
+                if (seenKeys != null) {
+                    seenKeys.clear();
+                }
+
+                for (int t = 0; t < tileCount; t++) {
+                    int step = blockStep[t];
+                    if (step > maxStep) {
+                        continue;
+                    }
+                    int minX = tileMinX[t];
+                    int minZ = tileMinZ[t];
+                    int tileSpan = gridWidth * step;
+                    int maxX = minX + tileSpan - 1;
+                    int maxZ = minZ + tileSpan - 1;
+                    int minRegX = Math.floorDiv(Math.floorDiv(minX - reach, 16), spacing);
+                    int maxRegX = Math.floorDiv(Math.floorDiv(maxX + reach, 16), spacing);
+                    int minRegZ = Math.floorDiv(Math.floorDiv(minZ - reach, 16), spacing);
+                    int maxRegZ = Math.floorDiv(Math.floorDiv(maxZ + reach, 16), spacing);
+
+                    for (int rz = minRegZ; rz <= maxRegZ; rz++) {
+                        for (int rx = minRegX; rx <= maxRegX; rx++) {
+                            if (provider.isRegionCached(rx, rz)) {
+                                continue;
+                            }
+                            long key = (((long) rx) << 32) | (rz & 0xFFFFFFFFL);
+                            if (seenKeys == null) {
+                                seenKeys = new HashSet<>(16);
+                            }
+                            if (seenKeys.add(key)) {
+                                if (coldTasks == null) {
+                                    coldTasks = new ArrayList<>(16);
+                                }
+                                coldTasks.add(new ColdRegionTask(provider, rx, rz));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (coldTasks == null || coldTasks.isEmpty()) {
+                return;
+            }
+            if (executor == null || coldTasks.size() == 1) {
+                for (ColdRegionTask task : coldTasks) {
+                    task.provider().getForRegion(task.rx(), task.rz());
+                }
+                return;
+            }
+
+            java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(coldTasks.size());
+            for (ColdRegionTask task : coldTasks) {
+                try {
+                    executor.execute(() -> {
+                        try {
+                            task.provider().getForRegion(task.rx(), task.rz());
+                        } finally {
+                            latch.countDown();
+                        }
+                    });
+                } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                    try {
+                        task.provider().getForRegion(task.rx(), task.rz());
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+            }
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    latch.await();
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        /**
          * Populates the per-dispatch {@code structPieces} SSBO for a batch of tiles and writes
          * {@code (pieceStart & 0xFFFF) | ((pieceCount & 0xFFFF) << 16)} into {@code outTileMetaW[t]}.
          *
@@ -805,6 +930,11 @@ public final class LandmarkStructureCompiler {
         ChunkPos getPotentialChunkForRegion(int regionX, int regionZ) {
             return placement.getPotentialStructureChunk(
                     worldSeed, regionX * placement.spacing(), regionZ * placement.spacing());
+        }
+
+        boolean isRegionCached(int regionX, int regionZ) {
+            long key = (((long) regionX) << 32) | (regionZ & 0xFFFFFFFFL);
+            return regionCache.containsKey(key);
         }
 
         List<PlacedLandmarkPiece> getForRegion(int regionX, int regionZ) {
@@ -1083,11 +1213,11 @@ public final class LandmarkStructureCompiler {
             }
             Structure structure = structureSetHolder.value().structures().getFirst().structure().value();
 
-            // Fast center biome pre-rejection at actual surface Y (avoids 3D cave biomes under mountains)
+            // Fast 2D surface-biome pre-rejection using chunkSurfaceLevel (avoids 3D density column
+            // march on ~90% of candidate regions while still avoiding underground cave biomes).
             int cx = chunkPos.getMiddleBlockX();
             int cz = chunkPos.getMiddleBlockZ();
-            int surfY = Math.max(heightGen.getSeaLevel(),
-                    heightGen.getFirstOccupiedHeight(cx, cz, Heightmap.Types.WORLD_SURFACE_WG, heightAccessor, randomState));
+            int surfY = fastApproxSurfaceY(heightGen, heightAccessor, randomState, cx, cz);
             Holder<Biome> centerBiome = biomeResolver.getNoiseBiome(
                     QuartPos.fromBlock(cx), QuartPos.fromBlock(surfY), QuartPos.fromBlock(cz));
             if (!matchesStructureBiomes(structure, centerBiome)) {
@@ -1214,11 +1344,10 @@ public final class LandmarkStructureCompiler {
             }
             Structure structure = structureSetHolder.value().structures().getFirst().structure().value();
 
-            // Fast center Dark Forest pre-check at actual surface Y
+            // Fast 2D Dark Forest pre-check via chunkSurfaceLevel (avoids 3D height march on rejects)
             int startX = chunkPos.getBlockX(7);
             int startZ = chunkPos.getBlockZ(7);
-            int surfY = Math.max(heightGen.getSeaLevel(),
-                    heightGen.getFirstOccupiedHeight(startX, startZ, Heightmap.Types.WORLD_SURFACE_WG, heightAccessor, randomState));
+            int surfY = fastApproxSurfaceY(heightGen, heightAccessor, randomState, startX, startZ);
             Holder<Biome> centerBiome = biomeResolver.getNoiseBiome(
                     QuartPos.fromBlock(startX), QuartPos.fromBlock(surfY), QuartPos.fromBlock(startZ));
             if (!matchesStructureBiomes(structure, centerBiome)) {
@@ -1406,11 +1535,10 @@ public final class LandmarkStructureCompiler {
                 return List.of();
             }
 
-            // Fast center biome rejection across all entries in the set at actual surface Y
+            // Fast 2D center biome rejection across all entries in the set (avoids 3D height march)
             int midX = chunkPos.getMiddleBlockX();
             int midZ = chunkPos.getMiddleBlockZ();
-            int surfY = Math.max(heightGen.getSeaLevel(),
-                    heightGen.getFirstOccupiedHeight(midX, midZ, Heightmap.Types.WORLD_SURFACE_WG, heightAccessor, randomState));
+            int surfY = fastApproxSurfaceY(heightGen, heightAccessor, randomState, midX, midZ);
             Holder<Biome> centerBiome = biomeResolver.getNoiseBiome(
                     QuartPos.fromBlock(midX), QuartPos.fromBlock(surfY), QuartPos.fromBlock(midZ));
             boolean anyBiomeMatch = false;
@@ -1447,7 +1575,11 @@ public final class LandmarkStructureCompiler {
                         idx++;
                     }
                     var picked = pool.get(idx);
-                    PiecesContainer candidate = tryGenerateJigsawPieces(picked.structure().value(), chunkPos, sampler);
+                    // Preserve exact selRng draw sequence while skipping expensive Jigsaw placement for
+                    // village variants whose biome doesn't match this chunk's surface biome!
+                    PiecesContainer candidate = matchesStructureBiomes(picked.structure().value(), centerBiome)
+                            ? tryGenerateJigsawPieces(picked.structure().value(), chunkPos, sampler)
+                            : null;
                     if (candidate != null) {
                         chosenStructure = picked.structure();
                         container = candidate;
@@ -1654,6 +1786,20 @@ public final class LandmarkStructureCompiler {
         }
     }
 
+    private static int fastApproxSurfaceY(
+            NoiseBasedChunkGenerator heightGen,
+            LevelHeightAccessor heightAccessor,
+            RandomState randomState,
+            int x,
+            int z
+    ) {
+        int sea = heightGen.getSeaLevel();
+        int maxY = heightAccessor.getMaxY() - 4;
+        var chunkSurf = heightGen.generatorSettings().value().noiseRouter().chunkSurfaceLevel();
+        int approx = (int) Math.floor(randomState.sampleBlockValueUncached(chunkSurf, x, 0, z)) + 8;
+        return Math.max(sea, Math.min(maxY, approx));
+    }
+
     private static List<PlacedLandmarkPiece> extractJigsawPieces(
             List<StructurePiece> rawPieces,
             StructureFamily family,
@@ -1685,9 +1831,11 @@ public final class LandmarkStructureCompiler {
             BlockPos origin = pep.getPosition();
             BoundingBox bb = pep.getBoundingBox();
             if (isTerrainMatching && family != StructureFamily.BASTION_REMNANT) {
+                // GPU shader drapes terrainMatching pieces directly onto terrainTop - 1, so fast
+                // 2D chunkSurfaceLevel keeps bounding boxes aligned without 20-40 CPU 3D height marches per village!
                 int cx = (bb.minX() + bb.maxX()) >> 1;
                 int cz = (bb.minZ() + bb.maxZ()) >> 1;
-                int surfY = heightGen.getFirstOccupiedHeight(cx, cz, Heightmap.Types.WORLD_SURFACE_WG, heightAccessor, randomState);
+                int surfY = fastApproxSurfaceY(heightGen, heightAccessor, randomState, cx, cz) - 8;
                 int dy = (surfY - pep.getGroundLevelDelta()) - origin.getY();
                 if (Math.abs(dy) <= 24) {
                     origin = origin.offset(0, dy, 0);

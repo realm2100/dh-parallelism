@@ -1067,8 +1067,8 @@ public class VulkanLodGeneratorTest {
         cfg.gpuThrottleMode = "UNLIMITED";
         assertFalse(cfg.isGpuThrottled());
         cfg.gpuThrottleMode = "SMOOTH";
-        assertEquals(30, cfg.getThrottleDutyCyclePercent());
-        assertEquals(4, cfg.getThrottleMaxBatchTiles());
+        assertEquals(20, cfg.getThrottleDutyCyclePercent());
+        assertEquals(2, cfg.getThrottleMaxBatchTiles());
     }
 
     @Test

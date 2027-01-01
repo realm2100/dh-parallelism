@@ -6,6 +6,7 @@ import com.dhparallelism.generator.GpuFrameGovernor;
 import com.dhparallelism.generator.WorldGeneratorManager;
 import com.mojang.blaze3d.platform.VideoMode;
 import com.mojang.blaze3d.platform.Window;
+import com.seibel.distanthorizons.core.render.CameraZoom;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
 import net.minecraft.client.player.LocalPlayer;
@@ -94,6 +95,12 @@ public final class FrameTimeGovernor {
         LocalPlayer player = mc.player;
         if (player == null) {
             return true;
+        }
+        // Actively zooming (spyglass / zoom mods) is interactive inspection, never AFK/idle
+        CameraZoom zoom = CameraZoom.INSTANCE;
+        if (zoom != null && zoom.magnification > 1.0) {
+            lastMovementNanos = now;
+            return false;
         }
         double px = player.getX();
         double py = player.getY();

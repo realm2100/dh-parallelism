@@ -3,6 +3,7 @@ package com.dhparallelism;
 import com.dhparallelism.compiler.WorldShaderAssembler;
 import com.dhparallelism.config.DhParallelismConfig;
 import com.dhparallelism.generator.GpuFrameGovernor;
+import com.dhparallelism.generator.WorldGeneratorManager;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -284,5 +285,30 @@ public class FrameTimeGovernorTest {
                 "Floor calibration must learn natural ~13.33 ms baseline under continuous LOD load");
         assertTrue(gov.getGpuScale() > 0.50,
                 "After floor baseline calibration, gpuScale must recover above 0.50; got " + gov.getGpuScale());
+    }
+
+    @Test
+    void testCompileStatusTracksDimensionsCleanly() {
+        WorldGeneratorManager.endCompileStatus();
+        assertFalse(WorldGeneratorManager.isDimensionCompiling("minecraft:overworld"));
+        assertFalse(WorldGeneratorManager.isDimensionCompiling("minecraft:the_nether"));
+        assertNull(WorldGeneratorManager.getActiveCompileDimension());
+
+        WorldGeneratorManager.beginCompileStatus("minecraft:overworld");
+        assertTrue(WorldGeneratorManager.isDimensionCompiling("minecraft:overworld"));
+        assertFalse(WorldGeneratorManager.isDimensionCompiling("minecraft:the_nether"));
+        assertEquals("Overworld", WorldGeneratorManager.getActiveCompileDimension());
+
+        WorldGeneratorManager.beginCompileStatus("minecraft:the_nether");
+        assertTrue(WorldGeneratorManager.isDimensionCompiling("minecraft:overworld"));
+        assertTrue(WorldGeneratorManager.isDimensionCompiling("minecraft:the_nether"));
+
+        WorldGeneratorManager.endCompileStatus("minecraft:overworld");
+        assertFalse(WorldGeneratorManager.isDimensionCompiling("minecraft:overworld"));
+        assertTrue(WorldGeneratorManager.isDimensionCompiling("minecraft:the_nether"));
+
+        WorldGeneratorManager.endCompileStatus("minecraft:the_nether");
+        assertFalse(WorldGeneratorManager.isDimensionCompiling("minecraft:the_nether"));
+        assertNull(WorldGeneratorManager.getActiveCompileDimension());
     }
 }

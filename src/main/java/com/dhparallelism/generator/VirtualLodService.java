@@ -389,6 +389,17 @@ public final class VirtualLodService {
         bindings.clear();
     }
 
+    public boolean isCompleteLightInSqlite(FullDataSourceProviderV2 provider, long pos) {
+        if (provider == null) {
+            return false;
+        }
+        ProviderBinding binding = bindings.get(provider);
+        if (binding == null) {
+            return false;
+        }
+        return binding.overlayIndex.getState(pos) == SqliteOverlayIndex.STATE_COMPLETE_LIGHT;
+    }
+
     public int getActiveOverlayKeyCount(String dimIdOrNull) {
         int total = 0;
         for (ProviderBinding b : bindings.values()) {
@@ -530,6 +541,82 @@ public final class VirtualLodService {
             IBiomeWrapper[] biomes,
             EDhDirection adjDir
     ) {
+        if (adjDir != null && cached.hasFastEdge(adjDir)) {
+            long enc = FullDataMinMaxPosUtil.getEncodedMinMaxPos(adjDir);
+            int minX = FullDataMinMaxPosUtil.getAdjMinX(enc);
+            int maxX = FullDataMinMaxPosUtil.getAdjMaxX(enc);
+            int minZ = FullDataMinMaxPosUtil.getAdjMinZ(enc);
+            int maxZ = FullDataMinMaxPosUtil.getAdjMaxZ(enc);
+            int dirIdx = VirtualLodCache.CachedSection.cardinalEdgeIndex(adjDir);
+            byte[] edgeRaw = cached.decompressEdgesToScratch();
+            int totalEdgeRuns = cached.getTotalEdgeRuns();
+            int runIndex = cached.getEdgeRunStart(dirIdx);
+            int w0Base = VirtualLodCache.EDGE_RING_COLUMNS;
+            int w1Base = VirtualLodCache.EDGE_RING_COLUMNS + totalEdgeRuns * 4;
+            int countBase = dirIdx * VirtualLodCache.EDGE_STRIP_COLUMNS;
+            boolean horizontalRow = (maxZ - minZ == 1);
+
+            int blockPaletteSize = blocks.length;
+            int biomePaletteSize = biomes.length;
+            int[] pairCache = new int[Math.max(1, blockPaletteSize * biomePaletteSize)];
+            Arrays.fill(pairCache, -1);
+
+            FullDataPointIdMap mapping = target.mapping;
+            LongArrayList[] dataPoints = target.dataPoints;
+            ByteArrayList genSteps = target.columnGenerationSteps;
+            ByteArrayList compModes = target.columnWorldCompressionMode;
+            byte stepByte = EDhApiWorldGenerationStep.FEATURES.value;
+            byte compByte = EDhApiWorldCompressionMode.MERGE_SAME_BLOCKS.value;
+
+            for (int i = 0; i < SECTION_WIDTH; i++) {
+                int runCount = edgeRaw[countBase + i] & 0xFF;
+                if (runCount <= 0) {
+                    continue;
+                }
+                int relX = horizontalRow ? (minX + i) : minX;
+                int relZ = horizontalRow ? minZ : (minZ + i);
+                int colIdx = relX * SECTION_WIDTH + relZ;
+                LongArrayList col = dataPoints[colIdx];
+                if (col == null) {
+                    col = new LongArrayList(runCount);
+                    dataPoints[colIdx] = col;
+                } else {
+                    col.clear();
+                }
+                for (int r = 0; r < runCount; r++) {
+                    int off = (runIndex + r) * 4;
+                    int w0 = VirtualLodCache.CachedSection.readIntLE(edgeRaw, w0Base + off);
+                    int w1 = VirtualLodCache.CachedSection.readIntLE(edgeRaw, w1Base + off);
+                    int botRel = w0 & 0xFFF;
+                    int topRel = (w0 >>> 12) & 0xFFF;
+                    int height = topRel - botRel;
+                    int skyLight = (w0 >>> 24) & 0xF;
+                    int blkLight = (w0 >>> 28) & 0xF;
+                    int blockId = w1 & 0xFFFF;
+                    int biomeId = (w1 >>> 16) & 0xFFFF;
+                    if (blockId >= blockPaletteSize) blockId = 0;
+                    if (biomeId >= biomePaletteSize) biomeId = 0;
+                    int pairKey = blockId * biomePaletteSize + biomeId;
+                    int dhId = pairCache[pairKey];
+                    if (dhId < 0) {
+                        dhId = mapping.addIfNotPresentAndGetId(biomes[biomeId], blocks[blockId]);
+                        pairCache[pairKey] = dhId;
+                    }
+                    long packed = (dhId & 0x7FFFFFFFL)
+                            | ((height & 0xFFFL) << 32)
+                            | ((botRel & 0xFFFL) << 44)
+                            | ((skyLight & 0xFL) << 56)
+                            | ((blkLight & 0xFL) << 60);
+                    col.add(packed);
+                }
+                genSteps.set(colIdx, stepByte);
+                compModes.set(colIdx, compByte);
+                runIndex += runCount;
+            }
+            target.isEmpty = false;
+            return;
+        }
+
         byte[] raw = cached.decompressToScratch();
         int minX = 0;
         int maxX = SECTION_WIDTH;

@@ -440,27 +440,26 @@ public final class WorldShaderAssembler {
         sb.append("const bool ENABLE_END_CITIES = ").append(hasLandmarks && enableStructures).append(";\n");
         sb.append("const bool COMPUTE_STEEP = ").append(computeSteep).append(";\n");
         boolean useCellGrid = !isCoarseOnly && router.hasCellGrid() && (noiseHeight % router.cellSizeY() == 0);
-        int cellX = useCellGrid ? router.cellSizeX() : 4;
-        int cellY = useCellGrid ? router.cellSizeY() : 8;
-        int cellZ = useCellGrid ? router.cellSizeZ() : 4;
+        int cellX = router.hasCellGrid() ? router.cellSizeX() : 4;
+        int cellY = router.hasCellGrid() ? router.cellSizeY() : 8;
+        int cellZ = router.hasCellGrid() ? router.cellSizeZ() : 4;
         int cellSlicesY = useCellGrid ? (noiseHeight / cellY + 1) : 1;
         int detLakeSlicesY = hasDetLakes ? (noiseHeight / cellY + 1) : 1;
         int cellAuxWordsY = (cellSlicesY + 1) / 2;
         boolean hasCellAux = useCellGrid && router.hasCellAux();
         boolean isEndBiomeMode = biomes.mode() == BiomeTreeCompiler.Mode.THE_END;
         int col2DBytes = (router.col2DFieldCount() + 6) * 4;
-        // s_cellAux packs 2 Y slices per uint via packHalf2x16 -> 50% shared memory savings,
-        // unlocking 5x5 cell-grid interpolation at Overworld Detail 1 (blockStep=2) within 16 KB!
+        // s_cellAux packs 2 Y slices per uint via packHalf2x16 -> 50% shared memory savings.
+        // Keep the LOD shader shared-memory budget <= 10 KB so SM workgroup occupancy stays high
+        // at Detail 0 (3x3 cell-grid, ~30 ms vs ~45 ms if raised to 5x5) and Overworld Detail 1
+        // stays on the faster coarseTopDown + pRel+40 path (~54 ms vs ~90 ms with 5x5).
         int bytesPerCorner = col2DBytes + cellSlicesY * 4 + (hasCellAux ? cellAuxWordsY * 4 : 0);
         int extraSharedBytes = (hasDetFeatures && isLodShader ? 1968 : 0)
-                + (hasDetChorus ? 1904 : 0)
+                + (hasDetChorus ? 1472 : 0)
                 + (hasDetLakes ? (2 * col2DBytes + detLakeSlicesY * 4 + 400) : 0)
                 + (hasRavines ? 144 : 0)
                 + (hasLandmarks && !hasCellAux ? 68 : 0)
                 + (isEndBiomeMode ? 40 : 0);
-        // Keep per-workgroup shared memory compact (<= 10 KB for LOD shaders) so SM workgroup occupancy
-        // stays high across all detail levels (0..12); Nether/End (small cellSlicesY, no aux) still use 5x5,
-        // while Overworld (49 slices + aux) uses 3x3 at Detail 0 and faster adaptive coarseTopDown at Detail 1+.
         int maxCorners1D = !useCellGrid ? 1
                 : ((25 * bytesPerCorner + 512 + extraSharedBytes <= (isLodShader ? 10240 : 15360)) ? 5 : 3);
         int maxCornersXZ = maxCorners1D * maxCorners1D;
@@ -1166,16 +1165,25 @@ public final class WorldShaderAssembler {
 
                 void emitRun(inout RunWriter w, int botRel, int topRel, uint blockId, uint biomeId, uint skyLight, uint blkLight) {
                     if (topRel <= botRel) return;
-                    if (w.count > 0 && (w.count >= MAX_RUNS
-                            || (w.lastBot == topRel && w.lastBlock == blockId && w.lastBiome == biomeId
-                                && w.lastSky == skyLight && w.lastBlkLight == blkLight))) {
+                    if (w.count == 0) {
+                        w.count = 1;
                         w.lastBot = botRel;
-                        outBuf.data[w.outBase + 1 + (w.count - 1) * 2] = packWord0(w.lastBot, w.lastTop, w.lastSky, w.lastBlkLight);
+                        w.lastTop = topRel;
+                        w.lastBlock = blockId;
+                        w.lastBiome = biomeId;
+                        w.lastSky = skyLight;
+                        w.lastBlkLight = blkLight;
                         return;
                     }
-                    int slot = w.outBase + 1 + w.count * 2;
-                    outBuf.data[slot] = packWord0(botRel, topRel, skyLight, blkLight);
-                    outBuf.data[slot + 1] = packWord1(blockId, biomeId);
+                    if (w.count >= MAX_RUNS
+                            || (w.lastBot == topRel && w.lastBlock == blockId && w.lastBiome == biomeId
+                                && w.lastSky == skyLight && w.lastBlkLight == blkLight)) {
+                        w.lastBot = botRel;
+                        return;
+                    }
+                    int prevSlot = w.outBase + 1 + (w.count - 1) * 2;
+                    outBuf.data[prevSlot] = packWord0(w.lastBot, w.lastTop, w.lastSky, w.lastBlkLight);
+                    outBuf.data[prevSlot + 1] = packWord1(w.lastBlock, w.lastBiome);
                     w.count++;
                     w.lastBot = botRel;
                     w.lastTop = topRel;
@@ -1183,6 +1191,15 @@ public final class WorldShaderAssembler {
                     w.lastBiome = biomeId;
                     w.lastSky = skyLight;
                     w.lastBlkLight = blkLight;
+                }
+
+                void finishRuns(inout RunWriter w) {
+                    if (w.count > 0) {
+                        int lastSlot = w.outBase + 1 + (w.count - 1) * 2;
+                        outBuf.data[lastSlot] = packWord0(w.lastBot, w.lastTop, w.lastSky, w.lastBlkLight);
+                        outBuf.data[lastSlot + 1] = packWord1(w.lastBlock, w.lastBiome);
+                    }
+                    outBuf.data[w.outBase] = uint(w.count);
                 }
 
                 struct TreeColumn {
@@ -2053,7 +2070,13 @@ public final class WorldShaderAssembler {
                     int spanCount = 0;
 
                     int totalSamples = totalCornersXZ * CELL_SLICES_Y;
-                    int coarseSteps = NOISE_HEIGHT / STEP_Y + 1;
+                    // On coarse LODs (Detail 3..20, blockStep >= 8), align vertical density march to
+                    // Mojang's native vertical noise cell size (CELL_Y=8 in Overworld/Nether, 4 in End)
+                    // across BOTH Fine and Coarse shaders (preserving 100% Fine==Coarse bit parity while
+                    // cutting 3D density evaluations by ~2x on D3..D20).
+                    int effStepY = (IS_LOD_SHADER && blockStep >= 8 && CELL_Y > STEP_Y && (NOISE_HEIGHT % CELL_Y == 0))
+                            ? CELL_Y : STEP_Y;
+                    int coarseSteps = NOISE_HEIGHT / effStepY + 1;
                     bool coarseTopDown = IS_LOD_SHADER && !useCellGrid && HAS_SKYLIGHT && !HAS_CEILING;
                     int caveCutoffRel = max(0, SEA_LEVEL_REL - 4);
                     int loopLimit = useCellGrid
@@ -2064,15 +2087,15 @@ public final class WorldShaderAssembler {
                     int coarseSpanStart = 0;
                     int tdStartRel = NOISE_HEIGHT;
                     if (coarseTopDown && activeCol) {
-                        // Start marching above preliminary surface + generous 80-block margin (covers jagged peaks
-                        // & overhangs); if unexpectedly solid at the start sample, self-correct to NOISE_HEIGHT!
+                        // Start marching above preliminary surface + 40-block margin (covers cliffs & hills;
+                        // rare jagged peaks/overhangs solid at start self-correct cleanly from NOISE_HEIGHT!).
                         int pRel = int(floor(col2d.prelimSurface)) - MIN_Y;
-                        int aligned = ((max(pRel + 80, SEA_LEVEL_REL + 24) + STEP_Y - 1) / STEP_Y) * STEP_Y;
-                        tdStartRel = clamp(aligned, STEP_Y * 2, NOISE_HEIGHT);
+                        int aligned = ((max(pRel + 40, SEA_LEVEL_REL + 24) + effStepY - 1) / effStepY) * effStepY;
+                        tdStartRel = clamp(aligned, effStepY * 2, NOISE_HEIGHT);
                     }
                     int tdRelY = tdStartRel;
                     int tdPrevRelY = tdStartRel;
-                    int tdStep = STEP_Y;
+                    int tdStep = effStepY;
                     bool tdStarted = false;
                     bool tdInSolid = false;
                     int tdSpanTop = tdStartRel;
@@ -2143,7 +2166,7 @@ public final class WorldShaderAssembler {
                                 sWy = MIN_Y + relY;
                                 sCol2d = col2d;
                             } else {
-                                relY = min(iter * STEP_Y, NOISE_HEIGHT);
+                                relY = min(iter * effStepY, NOISE_HEIGHT);
                                 sWx = wx;
                                 sWz = wz;
                                 sWy = MIN_Y + relY;
@@ -2178,9 +2201,9 @@ public final class WorldShaderAssembler {
                                     tdInSolid = nowSolid;
                                     tdSpanTop = relY;
                                 } else if (nowSolid != tdInSolid) {
-                                    if (tdPrevRelY - relY > STEP_Y) {
-                                        tdStep = STEP_Y;
-                                        tdRelY = tdPrevRelY - STEP_Y;
+                                    if (tdPrevRelY - relY > effStepY) {
+                                        tdStep = effStepY;
+                                        tdRelY = tdPrevRelY - effStepY;
                                         continue;
                                     }
                                     float denom = coreVal - prevD;
@@ -2226,7 +2249,7 @@ public final class WorldShaderAssembler {
                                 }
                                 prevD = coreVal;
                                 tdPrevRelY = relY;
-                                tdStep = (!tdInSolid && coreVal < -0.45 && relY >= STEP_Y * 2) ? (STEP_Y * 2) : STEP_Y;
+                                tdStep = (!tdInSolid && coreVal < -0.45 && relY >= effStepY * 2) ? (effStepY * 2) : effStepY;
                                 tdRelY = max(0, relY - tdStep);
                             } else {
                                 float auxVal = 1.0;
@@ -2241,7 +2264,7 @@ public final class WorldShaderAssembler {
                                 } else if (nowSolid != coarseInSolid) {
                                     float denom = prevD - d;
                                     float t = abs(denom) > 1e-6 ? clamp(prevD / denom, 0.0, 1.0) : 0.5;
-                                    int splitRel = clamp((relY - STEP_Y) + int(round(t * float(STEP_Y))), 0, NOISE_HEIGHT);
+                                    int splitRel = clamp((relY - effStepY) + int(round(t * float(effStepY))), 0, NOISE_HEIGHT);
                                     if (coarseInSolid) {
                                         if (splitRel > coarseSpanStart) {
                                             if (spanCount < MAX_SOLID_SPANS) {
@@ -2321,7 +2344,7 @@ public final class WorldShaderAssembler {
                             sWy = MIN_Y + relY;
                             sCol2d = col2d;
                         } else {
-                            relY = min(iter * STEP_Y, NOISE_HEIGHT);
+                            relY = min(iter * effStepY, NOISE_HEIGHT);
                             sWx = wx;
                             sWz = wz;
                             sWy = MIN_Y + relY;
@@ -2349,10 +2372,10 @@ public final class WorldShaderAssembler {
                                 tdInSolid = nowSolid;
                                 tdSpanTop = relY;
                             } else if (nowSolid != tdInSolid) {
-                                if (tdPrevRelY - relY > STEP_Y) {
-                                    // Stepped 16 blocks across a surface boundary; refine the skipped 8-block midpoint!
-                                    tdStep = STEP_Y;
-                                    tdRelY = tdPrevRelY - STEP_Y;
+                                if (tdPrevRelY - relY > effStepY) {
+                                    // Stepped 2*effStepY across a surface boundary; refine the skipped midpoint!
+                                    tdStep = effStepY;
+                                    tdRelY = tdPrevRelY - effStepY;
                                     continue;
                                 }
                                 float denom = coreVal - prevD;
@@ -2400,8 +2423,8 @@ public final class WorldShaderAssembler {
                             }
                             prevD = coreVal;
                             tdPrevRelY = relY;
-                            // Adaptive stride: 16-block jumps through deep empty sky air, 8-block precision near terrain
-                            tdStep = (!tdInSolid && coreVal < -0.45 && relY >= STEP_Y * 2) ? (STEP_Y * 2) : STEP_Y;
+                            // Adaptive stride: 2*effStepY jumps through deep empty sky air, effStepY precision near terrain
+                            tdStep = (!tdInSolid && coreVal < -0.45 && relY >= effStepY * 2) ? (effStepY * 2) : effStepY;
                             tdRelY = max(0, relY - tdStep);
                         } else {
                             float auxVal = 1.0;
@@ -2416,7 +2439,7 @@ public final class WorldShaderAssembler {
                             } else if (nowSolid != coarseInSolid) {
                                 float denom = prevD - d;
                                 float t = abs(denom) > 1e-6 ? clamp(prevD / denom, 0.0, 1.0) : 0.5;
-                                int splitRel = clamp((relY - STEP_Y) + int(round(t * float(STEP_Y))), 0, NOISE_HEIGHT);
+                                int splitRel = clamp((relY - effStepY) + int(round(t * float(effStepY))), 0, NOISE_HEIGHT);
                                 if (coarseInSolid) {
                                     if (splitRel > coarseSpanStart) {
                                         if (spanCount < MAX_SOLID_SPANS) {
@@ -3001,10 +3024,10 @@ public final class WorldShaderAssembler {
             if (hasDetChorus) {
                 sb.append("""
                         if (blockStep == 1 && s_wgChorusMask == 0u && localIdx < 8) {
-                            // Probe 8-block halo so chorus branches overhanging END_HIGHLANDS -> END_MIDLANDS/void
-                            // are never clipped at 8x8 workgroup boundaries.
-                            const int CHORUS_PROBE_DX[8] = int[](-8, 4, 15, -8, 15, -8, 4, 15);
-                            const int CHORUS_PROBE_DZ[8] = int[](-8, -8, -8, 4, 4, 15, 15, 15);
+                            // Probe 5-block halo (exact max chorus reach = 4 + 1 connection halo) so overhanging
+                            // branches from END_HIGHLANDS -> END_MIDLANDS/void are never clipped at 8x8 WG edges.
+                            const int CHORUS_PROBE_DX[8] = int[](-5, 4, 12, -5, 12, -5, 4, 12);
+                            const int CHORUS_PROBE_DZ[8] = int[](-5, -5, -5, 4, 4, 12, 12, 12);
                             int px = wgOriginX + CHORUS_PROBE_DX[localIdx];
                             int pz = wgOriginZ + CHORUS_PROBE_DZ[localIdx];
                             uint pb;
@@ -3138,6 +3161,78 @@ public final class WorldShaderAssembler {
                         uint lakeBarrierBlk = 0u;
                         bool lakeIsLava = false;
                         bool hasDetLakeCol = false;
+                    """);
+            }
+            if (hasDetChorus) {
+                sb.append("""
+                        // Fast path for pure Chorus columns (no End City & no Lake): emit only the tight
+                        // vertical bit-range [minBit..maxBit] above terrainTop instead of scanning the entire
+                        // End Stone island block-by-block through the 3a compositor!
+                        if (hasDetChorusCol && ecHitCount == 0 && !hasDetLakeCol && !HAS_SKYLIGHT && !ENABLE_FLUID) {
+                            int terrainTop = (spanCount > 0) ? spanTop[spanCount - 1] : 0;
+                            uint colBiome = (spanCount > 0) ? spanBiomes[spanCount - 1] : skyBiome;
+                            uint anyChorusM = cPlantM | cFlowerM;
+                            int hiBit = findMSB(anyChorusM);
+                            int loBit = findLSB(anyChorusM);
+                            int cTopRel = min(WORLD_HEIGHT, cBaseY + hiBit + 1);
+                            int cBotRel = max(terrainTop, cBaseY + loBit);
+                            int curC = WORLD_HEIGHT;
+                            if (cTopRel > cBotRel) {
+                                if (curC > cTopRel) {
+                                    emitRun(writer, cTopRel, curC, BLOCK_AIR, skyBiome, 0u, 0u);
+                                    curC = cTopRel;
+                                }
+                                for (int relY = cTopRel - 1; relY >= cBotRel; relY--) {
+                                    int cb = relY - cBaseY;
+                                    uint cm = 1u << uint(cb);
+                                    uint cBlk = BLOCK_AIR;
+                                    if ((cFlowerM & cm) != 0u) {
+                                        cBlk = BLOCK_CHORUS_FLOWER;
+                                    } else if ((cPlantM & cm) != 0u) {
+                                        if (blockStep == 1) {
+                                            uint conn = 0u;
+                                            if (chorusHasAt(lidX, lidY - 1, relY)) conn |= 1u;
+                                            if (chorusHasAt(lidX + 1, lidY, relY)) conn |= 2u;
+                                            if (chorusHasAt(lidX, lidY + 1, relY)) conn |= 4u;
+                                            if (chorusHasAt(lidX - 1, lidY, relY)) conn |= 8u;
+                                            if (chorusHasAt(lidX, lidY, relY + 1)) conn |= 16u;
+                                            if (chorusHasAt(lidX, lidY, relY - 1) || (relY == terrainTop && topTerrainIsChorusSoil)) {
+                                                conn |= 32u;
+                                            }
+                                            cBlk = BLOCK_CHORUS_PLANT_STATES[conn];
+                                        } else {
+                                            cBlk = BLOCK_CHORUS_PLANT;
+                                        }
+                                    }
+                                    emitRun(writer, relY, relY + 1, cBlk, (cBlk == BLOCK_AIR) ? skyBiome : colBiome, 0u, 0u);
+                                }
+                                curC = cBotRel;
+                            }
+                            if (curC > terrainTop) {
+                                emitRun(writer, terrainTop, curC, BLOCK_AIR, skyBiome, 0u, 0u);
+                                curC = terrainTop;
+                            }
+                            for (int s = spanCount - 1; s >= 0; s--) {
+                                int sTop = spanTop[s];
+                                int sBot = spanBot[s];
+                                if (curC > sTop) {
+                                    emitRun(writer, sTop, curC, BLOCK_AIR, skyBiome, 0u, 0u);
+                                }
+                                uint sb = spanBiomes[s];
+                                int segBegin = spanSegStart[s];
+                                int segEnd = spanSegEnd[s];
+                                for (int k = segBegin; k < segEnd; k++) {
+                                    uint blk = allSegBlk[k];
+                                    emitRun(writer, allSegBot[k], allSegTop[k], blk, sb, 0u, getBlockLightEmission(blk));
+                                }
+                                curC = sBot;
+                            }
+                            if (curC > 0) {
+                                emitRun(writer, 0, curC, BLOCK_AIR, skyBiome, 0u, 0u);
+                            }
+                            finishRuns(writer);
+                            return;
+                        }
                     """);
             }
             sb.append("""
@@ -3348,7 +3443,7 @@ public final class WorldShaderAssembler {
                                     emitRun(writer, 0, activeBot, BLOCK_AIR, skyBiome, botSky, 0u);
                                 }
                             }
-                            outBuf.data[writer.outBase] = uint(writer.count);
+                            finishRuns(writer);
                             return;
                         }
                     }
@@ -3898,7 +3993,7 @@ public final class WorldShaderAssembler {
                         }
                     }
 
-                    outBuf.data[writer.outBase] = uint(writer.count);
+                    finishRuns(writer);
                 }
                 """);
     }

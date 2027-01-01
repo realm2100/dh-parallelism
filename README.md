@@ -2,7 +2,7 @@
 
 A Minecraft **Fabric 26.4** mod that offloads **Distant Horizons 3.5.0** LOD world generation to the GPU via **Vulkan Compute Shaders** and **Stateless / Zero-SQLite Virtual LOD Streaming**.
 
-Instead of grinding CPU cores for hours and filling gigabytes of SQLite files for unvisited terrain, DH Parallelism compiles your world's live noise router, biome tree, material rules, deterministic features, surface ravines, and landmark structures into GLSL 450 compute shaders and streams LOD sections straight from an LZ4-compressed in-memory GPU cache—accelerating generation from ~100–300 chunks/s on CPU to **37,700–41,300+ chunks/s** at full `1×1` block resolution (and up to **4.45M chunks/s** equivalent at coarser LOD detail levels), while compositing real visited (`LIGHT`) chunks seamlessly on top.
+Instead of grinding CPU cores for hours and filling gigabytes of SQLite files for unvisited terrain, DH Parallelism compiles your world's live noise router, biome tree, material rules, deterministic features, surface ravines, and landmark structures into GLSL 450 compute shaders and streams LOD sections straight from an LZ4-compressed in-memory GPU cache—accelerating generation from ~100–300 chunks/s on CPU to **105,000–138,000+ chunks/s** at full `1×1` block resolution (and up to **16M–19M chunks/s** equivalent at coarser LOD detail levels), while compositing real visited (`LIGHT`) chunks seamlessly on top.
 
 ---
 
@@ -28,34 +28,35 @@ Instead of grinding CPU cores for hours and filling gigabytes of SQLite files fo
 
 ## Performance Benchmarks
 
-Benchmarked on **Minecraft 26.4 Overworld** (full shader with Overworld Landmarks, Villages, Surface Lakes, Ravines & Deterministic Features enabled) on an **NVIDIA GeForce RTX 5070 Ti** (Vulkan 1.4, low-priority async compute queue) and **AMD Ryzen 7 9800X3D** (`VulkanLodGeneratorTest`, unthrottled GPU + readback harness):
+Benchmarked on **Minecraft 26.4 Overworld** (full shader with Overworld Landmarks, Villages, Surface Lakes, Ravines & Deterministic Features enabled) on an **NVIDIA GeForce RTX 5070 Ti** (Vulkan 1.4, low-priority async compute queue) and **AMD Ryzen 7 9800X3D** (`SectionPerformanceProfilerTest` clock-stabilized steady-state & `VulkanLodGeneratorTest`, unthrottled GPU + readback):
 
-> **In-Game Pacing Note:** Benchmarks below measure unthrottled (`UNLIMITED`) GPU throughput. In normal gameplay, DH Parallelism defaults to **`BALANCED`** (`60%` duty cycle + automatic Frame-Time Governor) so GPU LOD streaming never stutters frame pacing.
+> **In-Game Pacing Note:** Benchmarks below measure unthrottled (`UNLIMITED`) GPU throughput. In normal gameplay, DH Parallelism defaults to **`BALANCED`** (`35%` Vulkan compute duty cycle + automatic Frame-Time Governor, leaving headroom for Minecraft + DH rendering) so GPU LOD streaming never stutters frame pacing.
 
 ### Batched GPU Dispatch (`16 sections/dispatch`, `64×64` columns/section, Overworld)
 
-| DH Detail Level | Block Grid | Chunks Generated | Wall Time (GPU Time) | Throughput | Speedup vs. ~200 ch/s CPU DH |
+| DH Detail Level | Block Grid | Chunks Generated | GPU Time (256 sec) | Throughput | Speedup vs. ~200 ch/s CPU DH |
 | :--- | :--- | ---: | :--- | ---: | ---: |
-| **Detail 0** | `1×1` blocks/col | `4,096` | `108.5 ms` (`106.2 ms`) | **37,736 chunks/s** *(up to ~41.3k)* | **~189×** |
-| **Detail 1** | `2×2` blocks/col | `16,384` | `170.6 ms` (`169.5 ms`) | **96,043 chunks/s** | **~480×** |
-| **Detail 2** | `4×4` blocks/col | `65,536` | `189.1 ms` (`188.0 ms`) | **346,642 chunks/s** | **~1,733×** |
-| **Detail 3** | `8×8` blocks/col | `262,144` | `205.3 ms` (`204.1 ms`) | **1,277,089 chunks/s** | **~6,385×** |
-| **Detail 4** | `16×16` blocks/col | `1,048,576` | `235.8 ms` (`234.4 ms`) | **4,447,833 chunks/s** | **~22,239×** |
+| **Detail 0** *(Fine)* | `1×1` blocks/col | `4,096` | `30.4 ms` (`29.7–38.8 ms`) | **134,800 chunks/s** *(up to ~138k)* | **~674×** |
+| **Detail 1** *(Fine)* | `2×2` blocks/col | `16,384` | `51.1 ms` (`51.1–60.8 ms`) | **320,800 chunks/s** | **~1,604×** |
+| **Detail 2** *(Fine)* | `4×4` blocks/col | `65,536` | `69.1 ms` (`69.0–77.6 ms`) | **949,100 chunks/s** | **~4,746×** |
+| **Detail 3** *(Coarse)* | `8×8` blocks/col | `262,144` | `42.9 ms` (`42.4–50.0 ms`) | **6,118,000 chunks/s** | **~30,590×** |
+| **Detail 4** *(Coarse)* | `16×16` blocks/col | `1,048,576` | `59.9 ms` (`54.7–65.8 ms`) | **17,517,000 chunks/s** *(up to ~19.2M)* | **~87,585×** |
 
 ### Multi-Threaded Single-Section Pipeline (`8 threads`, `8 compute slots`, GPU + host readback)
 
 | DH Detail Level | Sections / Chunks | Wall Time | Throughput |
 | :--- | :--- | ---: | ---: |
-| **Detail 0** (`1×1`) | `256` sections (`4,096` chunks) | `271.5 ms` | **15,087 chunks/s** |
-| **Detail 2** (`4×4`) | `256` sections (`65,536` chunks) | `737.7 ms` | **88,843 chunks/s** |
+| **Detail 0** (`1×1`) | `256` sections (`4,096` chunks) | `137.0 ms` | **29,889 chunks/s** |
+| **Detail 2** (`4×4`) | `256` sections (`65,536` chunks) | `318.2 ms` | **205,960 chunks/s** |
 
-### Shader Compilation & Landmark Atlas Overhead
+### Nether, End, Neighbor Unpack & Landmark Atlas Overhead
 
-| Dimension | Landmark Atlas | Assemble + SPIR-V Compile | Notes |
-| :--- | :--- | ---: | :--- |
-| **Overworld** | `354` templates, `694.8 KB` VRAM | `186.0 ms` (`31.3 ms` AST + `154.7 ms` SPIR-V) | Empty-terrain landmark overhead: **`1.070×`** (`70.7 ms` vs `66.1 ms`) |
-| **The Nether** | `174` templates, `1,041.9 KB` VRAM | `94.5 ms` | Fortresses + Bastion Remnants |
-| **The End** | `20` templates, `49.7 KB` VRAM | `85.2 ms` | End Cities + Ships (`4.77 ms` tower D0, `3.61 ms` ship D0) |
+| Subsystem / Dimension | Landmark Atlas / Metric | Measured Performance (v4.2.0) | Notes |
+| :--- | :--- | :--- | :--- |
+| **Overworld Landmarks** | `354` templates, `694.8 KB` VRAM | Empty-terrain overhead: **`1.009×`** (`22.45 ms` vs `22.25 ms`) | Parallel Fine+Coarse `-O` cold compile: `~6.5 s` (cached on disk in ms) |
+| **The Nether** | `174` templates, `1,041.9 KB` VRAM | D0: **`16.7 ms`** (256 sec) | Fortresses + Bastion Remnants |
+| **The End** | `20` templates, `49.7 KB` VRAM | D0: **`75.7 ms`** (256 sec); Tower **`2.30 ms`**, Ship **`1.18 ms`** | End Cities + Ships + Bit-exact Chorus Fruit |
+| **Virtual LOD Edge Unpack** | 4 cardinal borders (`N+S+E+W`) | **`53.6 µs`** total (`10.4–18.3 µs` / edge) | Compact LZ4 4-edge ring (**6.4×** faster neighbor feed) |
 
 Subsequent world loads hit the SHA-256 atomic on-disk SPIR-V and Vulkan pipeline cache in `config/dh-parallelism-cache/` and initialize in milliseconds.
 
@@ -63,7 +64,7 @@ Subsequent world loads hit the SHA-256 atomic on-disk SPIR-V and Vulkan pipeline
 
 ## Vanilla Parity Metrics
 
-Verified automatically across **52 hardware Vulkan & unit tests** (`VanillaParityScorecardTest`, `VulkanLodGeneratorTest`, `LandmarkStructureTest`, `SurfaceLakesAndCarversTest`, `VirtualLodCacheTest`, `VisualParityAndShutdownTest`, `FrameTimeGovernorTest`) against Mojang's live MC 26.4 `NoiseChunk`, `ChunkTerrainBuilder`, `Biome`, `CanyonWorldCarver`, and `StructureSet` generators:
+Verified automatically across **61 hardware Vulkan & unit tests** (`VanillaParityScorecardTest`, `VulkanLodGeneratorTest`, `LandmarkStructureTest`, `SurfaceLakesAndCarversTest`, `VirtualLodCacheTest`, `VisualParityAndShutdownTest`, `FrameTimeGovernorTest`, `DhRenderDistanceControllerTest`, `UpdateCheckerTest`) against Mojang's live MC 26.4 `NoiseChunk`, `ChunkTerrainBuilder`, `Biome`, `CanyonWorldCarver`, and `StructureSet` generators:
 
 | Worldgen Component | Measured Parity |
 | :--- | :--- |
@@ -77,8 +78,8 @@ Verified automatically across **52 hardware Vulkan & unit tests** (`VanillaParit
 | **Surface Ravine Carver** (vs. `CanyonWorldCarver`) | **`90.1%` carved surface IoU** (`99%` precision / `91%` recall) |
 | **Landmarks & Structures** (All 9 families, 3 dims) | **`100.00%` (`441/441`)** region chunk parity; **`100.00%`** End City (`26,239/26,239` D0 voxels) & Nether Fortress piece layouts |
 | **End Chorus Fruit** | **`25 / 25` (`100.00%`)** bit-exact D0 voxels + slender root-aligned D1 (`2×2`) & D2 (`4×4`) stalks |
-| **Cross-Detail LOD Consistency** (`D1–D4` vs. `D0`) | **`0.76–0.93` blocks** mean height error, `98.8–100.0%` biome, `100.0%` water |
-| **Virtual LOD LZ4 Round-Trip** | **`100%` bit-exact** RLE decompression (`~5.2×` compression, `~34.4 KB` / section) |
+| **Cross-Detail LOD Consistency** (`D1–D4` vs. `D0`) | **`0.55–0.93` blocks** mean height error, `98.8–100.0%` biome, `100.0%` water |
+| **Virtual LOD LZ4 Round-Trip** | **`100%` bit-exact** RLE & 4-edge ring decompression (`~5.7×` compression, `~26.2 KB` / section) |
 
 ---
 
@@ -147,7 +148,7 @@ Configure everything in-game via **Mods → DH Parallelism → Configure** or `/
 }
 ```
 
-- **`gpuThrottleMode`**: `"SMOOTH"` (`30%` duty, max 4 tiles), `"BALANCED"` (`60%` duty, max 8 tiles, default), `"FAST"` (`85%` duty, max 12 tiles), or `"UNLIMITED"` (`100%`, bypasses Frame-Time Governor).
+- **`gpuThrottleMode`**: `"SMOOTH"` (`20%` Vulkan duty, max 2 tiles), `"BALANCED"` (`35%` Vulkan duty, max 4 tiles, default), `"FAST"` (`65%` Vulkan duty, max 8 tiles), or `"UNLIMITED"` (`100%`, max 16 tiles, bypasses Frame-Time Governor).
 - **`lazyDetail0RadiusChunks`**: `> 0` generates Detail-0 LODs within that chunk radius or when zoomed in (`16` default); `0` = zoom / near-real-chunks only; `-1` = DH default.
 - **`preferredGpuIndex`**: `-1` auto-selects the best discrete Vulkan GPU, or set an explicit physical device index (JSON-only).
 
@@ -159,10 +160,10 @@ Configure everything in-game via **Mods → DH Parallelism → Configure** or `/
 ./gradlew build
 ```
 
-Run the full 56-test unit + Vulkan hardware suite (or `--tests com.dhparallelism.VanillaParityScorecardTest` for the standalone parity scorecard):
+Run the full 61-test unit + Vulkan hardware suite (or `./gradlew test -Pbenchmark` for the 8-suite per-section performance profiler, or `--tests com.dhparallelism.VanillaParityScorecardTest` for the standalone parity scorecard):
 
 ```bash
 ./gradlew test
 ```
 
-The built mod JAR is placed in `build/libs/dh-parallelism-4.1.0.jar`.
+The built mod JAR is placed in `build/libs/dh-parallelism-4.2.0.jar`.

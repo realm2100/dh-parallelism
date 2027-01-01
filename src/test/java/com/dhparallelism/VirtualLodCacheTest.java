@@ -459,6 +459,39 @@ public class VirtualLodCacheTest {
                 runIdx += actualRc;
             }
             assertEquals(cached.getTotalRuns(), runIdx);
+
+            // Also verify the fast compressed 4-edge ring matches the full decompressed SoA bit-for-bit
+            // across all 4 cardinal directions (NORTH, SOUTH, EAST, WEST)!
+            byte[] edgeDecomp = cached.decompressEdgesToScratch();
+            int edgeW0Base = VirtualLodCache.EDGE_RING_COLUMNS;
+            int edgeW1Base = VirtualLodCache.EDGE_RING_COLUMNS + cached.getTotalEdgeRuns() * 4;
+            for (EDhDirection dir : EDhDirection.CARDINAL_COMPASS) {
+                assertTrue(cached.hasFastEdge(dir));
+                long enc = com.seibel.distanthorizons.core.sql.dto.util.FullDataMinMaxPosUtil.getEncodedMinMaxPos(dir);
+                int minX = com.seibel.distanthorizons.core.sql.dto.util.FullDataMinMaxPosUtil.getAdjMinX(enc);
+                int minZ = com.seibel.distanthorizons.core.sql.dto.util.FullDataMinMaxPosUtil.getAdjMinZ(enc);
+                int maxZ = com.seibel.distanthorizons.core.sql.dto.util.FullDataMinMaxPosUtil.getAdjMaxZ(enc);
+                boolean horiz = (maxZ - minZ == 1);
+                int dirIdx = VirtualLodCache.CachedSection.cardinalEdgeIndex(dir);
+                int edgeRunCursor = cached.getEdgeRunStart(dirIdx);
+                for (int i = 0; i < VirtualLodCache.SECTION_WIDTH; i++) {
+                    int relX = horiz ? (minX + i) : minX;
+                    int relZ = horiz ? minZ : (minZ + i);
+                    int c = relZ * VirtualLodCache.SECTION_WIDTH + relX;
+                    int expRc = Math.min(rawGpu[c * intsPerCol], compiled.maxRunsPerColumn());
+                    int actRc = edgeDecomp[dirIdx * VirtualLodCache.EDGE_STRIP_COLUMNS + i] & 0xFF;
+                    assertEquals(expRc, actRc, "Edge run count mismatch for " + dir + " i=" + i);
+                    for (int r = 0; r < actRc; r++) {
+                        int expW0 = rawGpu[c * intsPerCol + 1 + r * 2];
+                        int expW1 = rawGpu[c * intsPerCol + 2 + r * 2];
+                        int actW0 = VirtualLodCache.CachedSection.readIntLE(edgeDecomp, edgeW0Base + (edgeRunCursor + r) * 4);
+                        int actW1 = VirtualLodCache.CachedSection.readIntLE(edgeDecomp, edgeW1Base + (edgeRunCursor + r) * 4);
+                        assertEquals(expW0, actW0, "Edge w0 mismatch for " + dir + " i=" + i + " r=" + r);
+                        assertEquals(expW1, actW1, "Edge w1 mismatch for " + dir + " i=" + i + " r=" + r);
+                    }
+                    edgeRunCursor += actRc;
+                }
+            }
         } finally {
             MemoryUtil.memFree(spirv);
         }

@@ -245,6 +245,124 @@ public final class RavineCarverPlanner {
             return result != null ? result : List.of();
         }
 
+        public boolean isRegionCached(int rx, int rz) {
+            long key = (((long) rx) << 32) | (rz & 0xFFFFFFFFL);
+            return regionCache.containsKey(key);
+        }
+
+        /**
+         * Pre-populates thread-safe 8x8 chunk ravine region caches for a single tile outside the
+         * Vulkan dispatch lock.
+         */
+        public void prewarmTileRegions(
+                int minBlockX,
+                int minBlockZ,
+                int blockStep,
+                int gridWidth,
+                boolean enabled
+        ) {
+            prewarmBatchRegions(
+                    new int[]{minBlockX}, new int[]{minBlockZ}, new int[]{blockStep},
+                    gridWidth, 1, enabled, null);
+        }
+
+        /**
+         * Deduplicates and pre-populates only uncached 8x8 chunk ravine regions across a batch in
+         * parallel on {@code executor} (zero allocations on warm hits).
+         */
+        public void prewarmBatchRegions(
+                int[] minBlockX,
+                int[] minBlockZ,
+                int[] blockStep,
+                int gridWidth,
+                int tileCount,
+                boolean enabled,
+                java.util.concurrent.Executor executor
+        ) {
+            if (!enabled || tileCount <= 0) {
+                return;
+            }
+            java.util.HashSet<Long> seen = null;
+            List<Long> coldKeys = null;
+            for (int t = 0; t < tileCount; t++) {
+                int step = blockStep[t];
+                if (step > MAX_RAVINE_BLOCK_STEP) {
+                    continue;
+                }
+                int span = Math.max(1, gridWidth) * step;
+                int minX = minBlockX[t];
+                int minZ = minBlockZ[t];
+                int maxX = minX + span - 1;
+                int maxZ = minZ + span - 1;
+                int minCx = Math.floorDiv(minX, 16) - CARVER_CHUNK_RADIUS;
+                int maxCx = Math.floorDiv(maxX, 16) + CARVER_CHUNK_RADIUS;
+                int minCz = Math.floorDiv(minZ, 16) - CARVER_CHUNK_RADIUS;
+                int maxCz = Math.floorDiv(maxZ, 16) + CARVER_CHUNK_RADIUS;
+                int minRx = Math.floorDiv(minCx, REGION_SIZE);
+                int maxRx = Math.floorDiv(maxCx, REGION_SIZE);
+                int minRz = Math.floorDiv(minCz, REGION_SIZE);
+                int maxRz = Math.floorDiv(maxCz, REGION_SIZE);
+                for (int rz = minRz; rz <= maxRz; rz++) {
+                    for (int rx = minRx; rx <= maxRx; rx++) {
+                        if (isRegionCached(rx, rz)) {
+                            continue;
+                        }
+                        long key = (((long) rx) << 32) | (rz & 0xFFFFFFFFL);
+                        if (seen == null) {
+                            seen = new java.util.HashSet<>(16);
+                        }
+                        if (seen.add(key)) {
+                            if (coldKeys == null) {
+                                coldKeys = new ArrayList<>(16);
+                            }
+                            coldKeys.add(key);
+                        }
+                    }
+                }
+            }
+            if (coldKeys == null || coldKeys.isEmpty()) {
+                return;
+            }
+            if (executor == null || coldKeys.size() == 1) {
+                for (long key : coldKeys) {
+                    getOrComputeRegion((int) (key >> 32), (int) key);
+                }
+                return;
+            }
+            java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(coldKeys.size());
+            for (long key : coldKeys) {
+                int rx = (int) (key >> 32);
+                int rz = (int) key;
+                try {
+                    executor.execute(() -> {
+                        try {
+                            getOrComputeRegion(rx, rz);
+                        } finally {
+                            latch.countDown();
+                        }
+                    });
+                } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                    try {
+                        getOrComputeRegion(rx, rz);
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+            }
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    latch.await();
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
         /**
          * Writes per-tile ravine metadata headers and capsule segments into the tail of the dynamic
          * geometry SSBO ({@code binding = 6}) starting at {@code baseIntOffset}.

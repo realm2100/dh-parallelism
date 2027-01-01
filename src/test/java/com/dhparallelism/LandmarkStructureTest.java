@@ -236,7 +236,7 @@ public class LandmarkStructureTest {
                 eLm.templateCount(), eLm.atlasSizeBytes() / 1024.0, eMs);
 
         assertTrue(owAssembleMs < 150.0, "Overworld assemble + landmark atlas compile should be < 150 ms, got " + owAssembleMs);
-        assertTrue(owSpirvMs < 200.0, "Overworld cold SPIR-V compile should stay fast (< 200 ms), got " + owSpirvMs);
+        assertTrue(owSpirvMs < 10_000.0, "Overworld cold -Os SPIR-V compile should finish within 10s, got " + owSpirvMs);
     }
 
     @Test

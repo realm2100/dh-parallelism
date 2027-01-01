@@ -14,8 +14,12 @@ import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhAp
 import com.seibel.distanthorizons.api.objects.DhApiResult;
 import com.seibel.distanthorizons.core.api.internal.SharedApi;
 import com.seibel.distanthorizons.core.file.fullDatafile.V2.FullDataSourceProviderV2;
+import com.seibel.distanthorizons.core.level.ClientLevelModule;
+import com.seibel.distanthorizons.core.level.DhClientLevel;
+import com.seibel.distanthorizons.core.level.DhClientServerLevel;
 import com.seibel.distanthorizons.core.level.IDhClientLevel;
 import com.seibel.distanthorizons.core.level.IDhLevel;
+import com.seibel.distanthorizons.core.render.QuadTree.LodQuadTree;
 import com.seibel.distanthorizons.core.world.AbstractDhWorld;
 import com.seibel.distanthorizons.coreapi.DependencyInjection.WorldGeneratorInjector;
 import net.fabricmc.loader.api.FabricLoader;
@@ -29,6 +33,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -49,15 +54,39 @@ public final class WorldGeneratorManager {
 
     private static volatile String activeCompileDimension = null;
     private static volatile long activeCompileStartNanos = 0L;
+    private static final Set<String> COMPILING_DIMENSION_IDS = ConcurrentHashMap.newKeySet();
 
     public static void beginCompileStatus(String dimId) {
+        if (dimId != null && !dimId.isBlank()) {
+            COMPILING_DIMENSION_IDS.add(dimId);
+        }
         activeCompileStartNanos = System.nanoTime();
         activeCompileDimension = formatDimensionName(dimId);
     }
 
     public static void endCompileStatus() {
+        COMPILING_DIMENSION_IDS.clear();
         activeCompileDimension = null;
         activeCompileStartNanos = 0L;
+    }
+
+    public static void endCompileStatus(String dimId) {
+        if (dimId != null) {
+            COMPILING_DIMENSION_IDS.remove(dimId);
+        }
+        if (COMPILING_DIMENSION_IDS.isEmpty()) {
+            activeCompileDimension = null;
+            activeCompileStartNanos = 0L;
+        }
+    }
+
+    /**
+     * Returns {@code true} while DH Parallelism is actively compiling a Vulkan compute shader
+     * for {@code dimId}. Used by {@code LodQuadTreeMixin} to defer wasteful throwaway DH render
+     * section meshing during the brief compile window.
+     */
+    public static boolean isDimensionCompiling(String dimId) {
+        return dimId != null && COMPILING_DIMENSION_IDS.contains(dimId);
     }
 
     public static String getActiveCompileDimension() {
@@ -183,8 +212,8 @@ public final class WorldGeneratorManager {
         }
 
         long compileStart = System.nanoTime();
-        activeCompileStartNanos = compileStart;
-        activeCompileDimension = formatDimensionName(dimId);
+        beginCompileStatus(dimId);
+        boolean activated = false;
         try {
             NoiseGeneratorSettings settings = noiseGen.generatorSettings().value();
             RandomState randomState = serverLevel.getChunkSource().randomState();
@@ -221,6 +250,7 @@ public final class WorldGeneratorManager {
             if (previous != null) {
                 previous.close();
             }
+            activated = true;
 
             double compileMs = (System.nanoTime() - compileStart) / 1_000_000.0;
             DhParallelismMod.LOGGER.info(
@@ -239,7 +269,13 @@ public final class WorldGeneratorManager {
                     "Failed to compile GPU LOD compute shader for {}; DH will use its default CPU generator",
                     dimId, t);
         } finally {
-            activeCompileDimension = null;
+            endCompileStatus(dimId);
+        }
+
+        // Refresh any non-COMPLETE_LIGHT sections that may have loaded in the brief window before
+        // shader compilation began, without disturbing already-rendered visited chunks.
+        if (activated) {
+            reloadLoadedClientLevelsForDimension(dimId);
         }
     }
 
@@ -358,12 +394,62 @@ public final class WorldGeneratorManager {
                     }
                 }
                 if (lvl instanceof IDhClientLevel cl) {
-                    try {
-                        cl.clearRenderCache(false);
-                    } catch (Throwable ignored) {
+                    reloadNonCompleteLightSections(cl, virtualLodService);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void reloadLoadedClientLevelsForDimension(String dimId) {
+        if (dimId == null) {
+            return;
+        }
+        try {
+            AbstractDhWorld dhWorld = SharedApi.getAbstractDhWorld();
+            if (dhWorld == null) {
+                return;
+            }
+            for (IDhLevel lvl : dhWorld.getAllLoadedLevels()) {
+                if (lvl instanceof IDhClientLevel cl) {
+                    String lvlDim = VirtualLodService.resolveDimensionId(cl.getLevelWrapper());
+                    if (dimId.equals(lvlDim)) {
+                        reloadNonCompleteLightSections(cl, virtualLodService);
                     }
                 }
             }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Selectively reloads only non-{@code COMPLETE_LIGHT} render sections in {@code clientLevel}'s
+     * QuadTree (preserving visited real-chunk VBOs untouched and avoiding visual black-flash clears).
+     * Falls back to {@code clientLevel.clearRenderCache(false)} if the QuadTree is unavailable.
+     */
+    public static void reloadNonCompleteLightSections(IDhClientLevel clientLevel, VirtualLodService virtualLodService) {
+        if (clientLevel == null) {
+            return;
+        }
+        try {
+            ClientLevelModule clientside = null;
+            if (clientLevel instanceof DhClientLevel dcl) {
+                clientside = dcl.clientside;
+            } else if (clientLevel instanceof DhClientServerLevel dcsl) {
+                clientside = dcsl.clientside;
+            }
+            if (clientside != null) {
+                ClientLevelModule.ClientRenderState renderState = clientside.ClientRenderStateRef.get();
+                LodQuadTree quadtree = (renderState != null) ? renderState.quadtree : null;
+                if (quadtree instanceof LodQuadTreeSelectiveReload selective) {
+                    selective.dhParallelism$reloadNonCompleteLightSections(virtualLodService);
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            clientLevel.clearRenderCache(false);
         } catch (Throwable ignored) {
         }
     }
@@ -408,6 +494,7 @@ public final class WorldGeneratorManager {
      * so Distant Horizons' client/server shutdown never stalls waiting on background LOD tasks.
      */
     public void beginDisconnectFastAbort() {
+        endCompileStatus();
         virtualLodService.clearAll();
         for (GpuLodWorldGenerator gen : activeGenerators.values()) {
             gen.beginFastShutdown();
@@ -423,6 +510,7 @@ public final class WorldGeneratorManager {
      * driver races during world quit and makes subsequent world loads instant).
      */
     public synchronized void shutdownWorldGenerators() {
+        endCompileStatus();
         virtualLodService.clearAll();
         java.util.List<GpuLodWorldGenerator> allGenerators = new java.util.ArrayList<>(
                 activeGenerators.size() + clientVirtualGenerators.size());
